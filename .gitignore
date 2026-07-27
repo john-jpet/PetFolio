@@ -1,0 +1,27 @@
+# Secrets — never commit (spec §29.3)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Local data: bare mirrors, DB volumes, model weights (spec §25.3)
+/data/
+/models/
+
+# Go
+/bin/
+*.exe
+*.test
+*.out
+
+# Node
+node_modules/
+dist/
+.vite/
+
+# Editor / OS
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
