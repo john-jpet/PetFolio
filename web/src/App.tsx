@@ -33,9 +33,11 @@ export default function App() {
     enabled: !!repoId,
   });
 
-  const portfolio = useQuery({
-    queryKey: ["portfolio", repoId, status.data?.indexed_commit],
-    queryFn: () => api.portfolioView(repoId!, 40),
+  // The whole repository graph, not just its roots: the graph is the product,
+  // and making the user double-click their way to it hid most of it.
+  const repoGraph = useQuery({
+    queryKey: ["repository-graph", repoId, status.data?.indexed_commit],
+    queryFn: () => api.repositoryView(repoId!),
     enabled: !!repoId,
   });
 
@@ -105,14 +107,14 @@ export default function App() {
 
       <main>
         <div className="pane graph-pane">
-          <h2>Portfolio graph</h2>
-          {portfolio.isLoading && <div className="muted">Loading graph…</div>}
-          {portfolio.error && (
-            <div className="error">{String(portfolio.error)}</div>
+          <h2>Repository graph</h2>
+          {repoGraph.isLoading && <div className="muted">Loading graph…</div>}
+          {repoGraph.error && (
+            <div className="error">{String(repoGraph.error)}</div>
           )}
-          {portfolio.data && (
+          {repoGraph.data && (
             <GraphView
-              projection={portfolio.data}
+              projection={repoGraph.data}
               highlighted={highlighted}
               onSelect={onSelect}
             />

@@ -154,6 +154,10 @@ export const api = {
   portfolioView: (id: string, limit = 40) =>
     get<Projection>(`/api/v1/views/portfolio/${id}?limit=${limit}`),
 
+  /** The whole structural graph. `limit` is a rendering cap, not a page size. */
+  repositoryView: (id: string, limit = 1500) =>
+    get<Projection>(`/api/v1/views/repository/${id}?limit=${limit}`),
+
   neighbors: (entityId: string, depth = 1, limit = 60) =>
     get<Projection>(
       `/api/v1/entities/${encodeURIComponent(entityId)}/neighbors?depth=${depth}&limit=${limit}`,

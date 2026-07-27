@@ -99,6 +99,7 @@ func (s *Server) Routes() http.Handler {
 		v1.GET("/entities/:id", s.handleEntity)
 		v1.GET("/entities/:id/neighbors", s.handleNeighbors)
 		v1.GET("/views/portfolio/:id", s.handlePortfolioView)
+		v1.GET("/views/repository/:id", s.handleRepositoryView)
 		v1.GET("/views/code/:id", s.handleCodeView)
 	}
 	return r
@@ -652,6 +653,29 @@ func (s *Server) handlePortfolioView(c *gin.Context) {
 		}
 	}
 	proj, err := s.reader.PortfolioProjection(c.Request.Context(),
+		indexer.RepositoryGraphID(repo), limit)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, proj)
+}
+
+// handleRepositoryView returns the whole structural graph for a repository —
+// the default view, rather than a root the user has to expand by hand.
+func (s *Server) handleRepositoryView(c *gin.Context) {
+	repo, err := s.reg.Get(c.Request.Context(), c.Param("id"))
+	if err != nil {
+		s.respondRepoError(c, err)
+		return
+	}
+	limit := 0
+	if v := c.Query("limit"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			limit = n
+		}
+	}
+	proj, err := s.reader.RepositoryProjection(c.Request.Context(),
 		indexer.RepositoryGraphID(repo), limit)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})

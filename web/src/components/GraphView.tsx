@@ -134,29 +134,79 @@ function toEdge(e: ProjectionEdge): Edge {
   };
 }
 
-const OPTIONS: Options = {
-  autoResize: true,
-  nodes: { labelHighlightBold: false },
-  edges: { smooth: { enabled: true, type: "dynamic", roundness: 0.5 } },
-  interaction: {
-    hover: true,
-    tooltipDelay: 200,
-    hideEdgesOnDrag: false,
-    // zoomSpeed is deliberately left at its default: overriding it makes zoom
-    // behave inconsistently across mice.
-  },
-  physics: {
-    solver: "forceAtlas2Based",
-    forceAtlas2Based: {
-      gravitationalConstant: -70,
-      centralGravity: 0.008,
-      springLength: 90,
-      springConstant: 0.09,
-      avoidOverlap: 0.4,
+/**
+ * Stabilization iterations to spend on a graph of `n` nodes.
+ *
+ * A physics step costs roughly linearly in node count, so a fixed iteration
+ * count that feels instant on a 50-node view takes half a minute on a
+ * 1000-node one. Measured on the reference machine: ~15 ms/iteration at 200
+ * nodes, ~75 ms at 1000. Trading iterations for size keeps the wait at a few
+ * seconds across the whole range, at the cost of a looser layout on big
+ * graphs — which are a hairball at any iteration count.
+ */
+function stabilizationIterations(n: number): number {
+  return Math.min(400, Math.max(80, Math.round(100000 / Math.max(n, 1))));
+}
+
+function optionsFor(nodeCount: number): Options {
+  const large = nodeCount > 400;
+  // Repulsion has to grow with the graph or the whole thing collapses into one
+  // ball: the containment tree alone pulls every symbol toward its file, and at
+  // a few hundred nodes the default spacing leaves no room between clusters.
+  const spread = Math.min(2.5, Math.max(1, nodeCount / 250));
+  return {
+    autoResize: true,
+    nodes: { labelHighlightBold: false },
+    edges: {
+      // Dynamic smoothing allocates a support node per edge, which is what
+      // makes a few thousand edges crawl. Straight lines above the threshold.
+      smooth: large ? false : { enabled: true, type: "dynamic", roundness: 0.5 },
     },
-    stabilization: { enabled: true, iterations: 400, fit: true },
-  },
-};
+    interaction: {
+      hover: true,
+      tooltipDelay: 200,
+      hideEdgesOnDrag: large,
+      // zoomSpeed is deliberately left at its default: overriding it makes zoom
+      // behave inconsistently across mice.
+    },
+    physics: {
+      solver: "forceAtlas2Based",
+      forceAtlas2Based: {
+        gravitationalConstant: -70 * spread,
+        centralGravity: 0.008 / spread,
+        springLength: 90 * spread,
+        springConstant: 0.09,
+        avoidOverlap: Math.min(0.9, 0.4 * spread),
+      },
+      stabilization: {
+        enabled: true,
+        iterations: stabilizationIterations(nodeCount),
+        fit: true,
+      },
+    },
+  };
+}
+
+/**
+ * Convert a projection into DataSet payloads, tolerating repeats.
+ *
+ * vis-data throws on a duplicate id, which takes down the whole pane, and an
+ * edge naming an absent endpoint makes vis-network invent a blank node. Both
+ * are cheap to defend against here, and the API has more than one projection
+ * builder capable of emitting the same edge id twice.
+ */
+function buildData(projection: Projection, highlighted: string[]) {
+  const nodes = new Map<string, Node>();
+  for (const n of projection.nodes) {
+    if (!nodes.has(n.id)) nodes.set(n.id, toNode(n, highlighted.includes(n.id)));
+  }
+  const edges = new Map<string, Edge>();
+  for (const e of projection.edges) {
+    if (edges.has(e.id) || !nodes.has(e.source) || !nodes.has(e.target)) continue;
+    edges.set(e.id, toEdge(e));
+  }
+  return { nodes: [...nodes.values()], edges: [...edges.values()] };
+}
 
 export function GraphView({ projection, highlighted = [], onSelect }: Props) {
   const containerRef = useRef<HTMLDivElement>(null);
@@ -168,15 +218,14 @@ export function GraphView({ projection, highlighted = [], onSelect }: Props) {
   useEffect(() => {
     if (!containerRef.current) return;
 
-    const nodes = new DataSet<Node>(
-      projection.nodes.map((n) => toNode(n, highlighted.includes(n.id))),
-    );
-    const edges = new DataSet<Edge>(projection.edges.map(toEdge));
+    const initial = buildData(projection, highlighted);
+    const nodes = new DataSet<Node>(initial.nodes);
+    const edges = new DataSet<Edge>(initial.edges);
 
     const network = new Network(
       containerRef.current,
       { nodes, edges },
-      OPTIONS,
+      optionsFor(projection.nodes.length),
     );
 
     networkRef.current = network;
@@ -204,26 +253,39 @@ export function GraphView({ projection, highlighted = [], onSelect }: Props) {
       setExpanding(id);
       try {
         const sub = await api.neighbors(id, 1, 40);
-        const newNodes = sub.nodes
-          .filter((n) => !nodes.get(n.id))
-          .map((n) => toNode(n, highlighted.includes(n.id)));
+        // Same duplicate guard as the initial build: a subgraph can repeat an
+        // id both against what is already rendered and within itself.
+        const newNodes: Node[] = [];
+        const seenNodes = new Set<string>();
+        for (const n of sub.nodes) {
+          if (nodes.get(n.id) || seenNodes.has(n.id)) continue;
+          seenNodes.add(n.id);
+          newNodes.push(toNode(n, highlighted.includes(n.id)));
+        }
         nodes.add(newNodes);
 
-        const newEdges = sub.edges
-          .filter(
-            (e) =>
-              !edges.get(e.id) &&
-              Boolean(nodes.get(e.source)) &&
-              Boolean(nodes.get(e.target)),
-          )
-          .map(toEdge);
+        const newEdges: Edge[] = [];
+        const seenEdges = new Set<string>();
+        for (const e of sub.edges) {
+          if (edges.get(e.id) || seenEdges.has(e.id)) continue;
+          if (!nodes.get(e.source) || !nodes.get(e.target)) continue;
+          seenEdges.add(e.id);
+          newEdges.push(toEdge(e));
+        }
         edges.add(newEdges);
 
         if (newNodes.length > 0 || newEdges.length > 0) {
           // Re-run physics for the additions only; the handler above freezes it
           // again once the layout settles.
           network.setOptions({
-            physics: { enabled: true, stabilization: { fit: false } },
+            physics: {
+              enabled: true,
+              stabilization: {
+                enabled: true,
+                iterations: stabilizationIterations(nodes.length),
+                fit: false,
+              },
+            },
           });
           network.stabilize();
         }
@@ -298,6 +360,7 @@ export function GraphView({ projection, highlighted = [], onSelect }: Props) {
     <div className="graph-wrap">
       <div ref={containerRef} className="graph-canvas" />
       <div className="graph-hint">
+        {projection.nodes.length} nodes · {projection.edges.length} edges ·
         click to inspect · double-click to expand
         {projection.truncated && " · view truncated"}
         {expanding && " · expanding…"}

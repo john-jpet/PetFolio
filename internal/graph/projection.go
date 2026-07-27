@@ -130,6 +130,166 @@ func (r *Reader) PortfolioProjection(ctx context.Context, repositoryID string, n
 	return proj, nil
 }
 
+// defaultRepositoryNodeLimit caps the whole-repository view.
+//
+// The cap exists for the renderer, not the database. vis-network lays out
+// roughly 1000 nodes in a few seconds and stays interactive; past that,
+// stabilization time grows superlinearly and the view becomes a hairball
+// nobody can read. Hitting the cap sets Truncated, so the UI can still say so
+// and fall back to progressive expansion (spec §24.3).
+const defaultRepositoryNodeLimit = 1500
+
+// RepositoryProjection returns the whole structural graph for one repository:
+// directories, files, packages and active symbols, plus the containment,
+// call and implementation edges among them.
+//
+// Commits and authors are deliberately excluded. They grow without bound as
+// history accrues, and they belong to the engineering-history view (spec §35.2)
+// rather than to the structural graph this renders.
+func (r *Reader) RepositoryProjection(ctx context.Context, repositoryID string, nodeLimit int) (*Projection, error) {
+	if nodeLimit <= 0 || nodeLimit > 5000 {
+		nodeLimit = defaultRepositoryNodeLimit
+	}
+	proj := &Projection{Nodes: []ProjectionNode{}, Edges: []ProjectionEdge{}, RootID: repositoryID}
+
+	err := r.read(ctx, func(tx neo4j.ManagedTransaction) error {
+		// Everything reachable from the repository root by containment, plus the
+		// packages and symbols hanging off its files. Ranked by depth in the
+		// hierarchy so that when the cap truncates the result, what survives is
+		// the top of the tree rather than an arbitrary slice of leaf symbols.
+		res, err := tx.Run(ctx, `
+			MATCH (repo:Repository {id: $repositoryId})
+			CALL (repo) {
+				// Directories and files, by containment from the root.
+				MATCH (repo)-[:CONTAINS*1..]->(x)
+				WHERE (x:Directory OR x:File) AND coalesce(x.deleted, false) = false
+				RETURN x
+			UNION
+				// The packages those files belong to.
+				MATCH (repo)-[:CONTAINS*1..]->(f:File)-[:BELONGS_TO]->(x:Package)
+				WHERE coalesce(f.deleted, false) = false
+				RETURN x
+			UNION
+				// Every active symbol the files declare, nested ones included:
+				// the writer links each symbol to its file with DEFINES.
+				MATCH (repo)-[:CONTAINS*1..]->(f:File)-[:DEFINES]->(x:Symbol)
+				WHERE coalesce(f.deleted, false) = false AND coalesce(x.active, true)
+				RETURN x
+			}
+			WITH repo, collect(DISTINCT x) AS rest
+			UNWIND ([repo] + rest) AS n
+			WITH n, CASE
+				WHEN n:Repository THEN 0
+				WHEN n:Directory  THEN 1
+				WHEN n:Package    THEN 2
+				WHEN n:File       THEN 3
+				ELSE 4 END AS rank
+			RETURN n.id AS id,
+			       coalesce(n.name, n.qualifiedName, n.path, '') AS name,
+			       coalesce(n.qualifiedName, '') AS qualifiedName,
+			       coalesce(n.path, '') AS path,
+			       coalesce(n.kind, head(labels(n))) AS type,
+			       coalesce(n.confidence, 1.0) AS confidence,
+			       size(coalesce(n.unresolvedCalls, [])) AS unresolved
+			ORDER BY rank, name
+			LIMIT $limit`,
+			map[string]any{"repositoryId": repositoryID, "limit": nodeLimit})
+		if err != nil {
+			return err
+		}
+
+		included := map[string]bool{}
+		for res.Next(ctx) {
+			rec := res.Record()
+			id := strVal(rec, "id")
+			if id == "" || included[id] {
+				continue
+			}
+			included[id] = true
+
+			typ := normalizeProjectionType(strVal(rec, "type"))
+			// A qualified name is the useful "where is this" string for a symbol,
+			// and the path is that string for everything else.
+			detail := strVal(rec, "path")
+			if typ == "repository" {
+				detail = ""
+			} else if qn := strVal(rec, "qualifiedName"); qn != "" && detail == "" {
+				detail = qn
+			}
+			proj.Nodes = append(proj.Nodes, ProjectionNode{
+				ID:         id,
+				Label:      strVal(rec, "name"),
+				Type:       typ,
+				Path:       detail,
+				Confidence: fltVal(rec, "confidence"),
+				// A symbol carrying unresolved calls was derived from incomplete
+				// information; surface that as inferred (spec §24.4).
+				Inferred: intVal(rec, "unresolved") > 0,
+			})
+		}
+		if err := res.Err(); err != nil {
+			return err
+		}
+
+		// Edges are restricted to the nodes that survived the cap, so the view
+		// never contains an edge pointing at something it does not render.
+		ids := make([]string, 0, len(included))
+		for id := range included {
+			ids = append(ids, id)
+		}
+		edgeRes, err := tx.Run(ctx, `
+			MATCH (a)-[rel]->(b)
+			WHERE a.id IN $ids AND b.id IN $ids
+			  AND type(rel) IN ['CONTAINS', 'DEFINES', 'BELONGS_TO', 'CALLS', 'IMPLEMENTS']
+			RETURN a.id AS source, b.id AS target, type(rel) AS type,
+			       coalesce(rel.confidence, 1.0) AS confidence,
+			       coalesce(rel.resolution, '') AS resolution`,
+			map[string]any{"ids": ids})
+		if err != nil {
+			return err
+		}
+		seenEdges := map[string]bool{}
+		for edgeRes.Next(ctx) {
+			rec := edgeRes.Record()
+			src, dst, typ := strVal(rec, "source"), strVal(rec, "target"), strVal(rec, "type")
+			key := src + "-" + typ + "->" + dst
+			if src == "" || dst == "" || seenEdges[key] {
+				continue
+			}
+			seenEdges[key] = true
+			proj.Edges = append(proj.Edges, ProjectionEdge{
+				ID: key, Source: src, Target: dst, Type: typ,
+				Confidence: fltVal(rec, "confidence"),
+				Resolution: strVal(rec, "resolution"),
+			})
+		}
+		return edgeRes.Err()
+	})
+	if err != nil {
+		return nil, fmt.Errorf("building repository projection: %w", err)
+	}
+	proj.Truncated = len(proj.Nodes) >= nodeLimit
+	return proj, nil
+}
+
+// normalizeProjectionType maps Neo4j labels onto the lowercase entity types the
+// frontend encodes as shape and colour. Symbol kinds are already lowercase and
+// pass through untouched.
+func normalizeProjectionType(typ string) string {
+	switch typ {
+	case "Repository":
+		return "repository"
+	case "Directory":
+		return "directory"
+	case "Package":
+		return "package"
+	case "File":
+		return "file"
+	default:
+		return typ
+	}
+}
+
 // CodeProjection returns a file's symbols and the calls among them — the
 // code view of spec §23.3.
 func (r *Reader) CodeProjection(ctx context.Context, fileID string, nodeLimit int) (*Projection, error) {
@@ -203,11 +363,20 @@ func (r *Reader) CodeProjection(ctx context.Context, fileID string, nodeLimit in
 		if err != nil {
 			return err
 		}
+		// Deduped by edge ID: the same call can be reached by more than one match,
+		// and a projection carrying two edges with one ID is one a renderer
+		// cannot load.
+		seenCalls := map[string]bool{}
 		for callRes.Next(ctx) {
 			rec := callRes.Record()
 			src, dst := strVal(rec, "source"), strVal(rec, "target")
+			id := src + "-CALLS->" + dst
+			if seenCalls[id] {
+				continue
+			}
+			seenCalls[id] = true
 			proj.Edges = append(proj.Edges, ProjectionEdge{
-				ID:         src + "-CALLS->" + dst,
+				ID:         id,
 				Source:     src,
 				Target:     dst,
 				Type:       "CALLS",
