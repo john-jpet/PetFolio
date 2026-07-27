@@ -230,6 +230,10 @@ The Anthropic API key is only consulted when you explicitly ask for it.
   fails fast if it is missing.
 - `LLM_TOKEN_BUDGET` is a hard breaker on cumulative tokens. Once exhausted the
   gateway refuses further calls rather than continuing to spend.
+- `CHAT_REQUESTS_PER_DAY` (default 10) and `CHAT_COOLDOWN_SECONDS` (default 10)
+  bound what one client can spend on the question path. The counters live in
+  Postgres, so a restart does not hand everyone a fresh allowance and several
+  API processes share one budget. Clients are identified by IP.
 - Insufficient evidence short-circuits **before** any provider call, so a
   question the graph cannot answer costs nothing.
 - Search embeddings run entirely locally and never cost anything.
@@ -240,6 +244,13 @@ The server logs its mode on every start.
 
 ## Security
 
+- **Asking a question cannot write to the graph.** Every query on the retrieval
+  and projection path runs in a Neo4j read session, so a write is refused by the
+  server rather than by convention — including from an auto-commit query that
+  never goes through `ExecuteRead`. Write sessions are reserved for indexing.
+- **`X-Forwarded-For` is not trusted.** Gin trusts every proxy by default, which
+  would let a caller choose the IP their rate limit is keyed on. Deployments
+  behind a real proxy should set it to that proxy's address in `Routes`.
 - **Secrets never reach logs.** `Config` implements `slog.LogValuer` and reports
   credentials as presence booleans. A test logs a config full of fake secrets
   and asserts none appear in the output.

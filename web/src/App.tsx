@@ -3,10 +3,21 @@ import { useQuery } from "@tanstack/react-query";
 import { api } from "./api";
 import { GraphView } from "./components/GraphView";
 import { ChatView } from "./components/ChatView";
+import { Dashboard } from "./components/Dashboard";
+
+const TABS = ["ask", "graph", "dashboard"] as const;
+type Tab = (typeof TABS)[number];
+
+const TAB_LABELS: Record<Tab, string> = {
+  ask: "Ask",
+  graph: "Graph",
+  dashboard: "Dashboard",
+};
 
 export default function App() {
   const [selected, setSelected] = useState<string | null>(null);
   const [highlighted, setHighlighted] = useState<string[]>([]);
+  const [tab, setTab] = useState<Tab>("ask");
 
   const repos = useQuery({
     queryKey: ["repositories"],
@@ -44,6 +55,20 @@ export default function App() {
   const onSelect = useCallback((id: string, label: string) => {
     setSelected(`${label} (${id.slice(0, 24)}…)`);
   }, []);
+
+  // Clicking a citation in Ask means "show me this in the graph", which now
+  // lives behind another tab. Without this the citation link would quietly do
+  // nothing visible.
+  const onFocusCitation = useCallback(() => setTab("graph"), []);
+
+  // The graph is mounted on first visit to its tab and then kept mounted, so
+  // switching tabs does not throw away a layout that took seconds to settle —
+  // or the pan and zoom the user set up. Mounting it hidden from the start
+  // would instead build the network in a zero-width container.
+  const [graphMounted, setGraphMounted] = useState(false);
+  useEffect(() => {
+    if (tab === "graph") setGraphMounted(true);
+  }, [tab]);
 
   useEffect(() => {
     document.title = repos.data?.repositories?.[0]
@@ -105,26 +130,74 @@ export default function App() {
         {s?.last_error && <div className="error">last error: {s.last_error}</div>}
       </section>
 
+      <nav className="tabs" role="tablist" aria-label="Views">
+        {TABS.map((t) => (
+          <button
+            key={t}
+            role="tab"
+            id={`tab-${t}`}
+            aria-selected={tab === t}
+            aria-controls={`panel-${t}`}
+            className={tab === t ? "tab active" : "tab"}
+            onClick={() => setTab(t)}
+          >
+            {TAB_LABELS[t]}
+          </button>
+        ))}
+      </nav>
+
       <main>
-        <div className="pane graph-pane">
-          <h2>Repository graph</h2>
-          {repoGraph.isLoading && <div className="muted">Loading graph…</div>}
-          {repoGraph.error && (
-            <div className="error">{String(repoGraph.error)}</div>
-          )}
-          {repoGraph.data && (
-            <GraphView
-              projection={repoGraph.data}
-              highlighted={highlighted}
-              onSelect={onSelect}
-            />
-          )}
-          {selected && <div className="selected">selected: {selected}</div>}
+        <div
+          className="pane chat-pane"
+          role="tabpanel"
+          id="panel-ask"
+          aria-labelledby="tab-ask"
+          hidden={tab !== "ask"}
+        >
+          <ChatView
+            repositoryId={repoId}
+            onCitationsChange={setHighlighted}
+            onFocusCitation={onFocusCitation}
+          />
         </div>
 
-        <div className="pane chat-pane">
-          <h2>Ask</h2>
-          <ChatView repositoryId={repoId} onCitationsChange={setHighlighted} />
+        {/* Kept in the tree once mounted; `hidden` only stops it being shown. */}
+        {graphMounted && (
+          <div
+            className="pane graph-pane"
+            role="tabpanel"
+            id="panel-graph"
+            aria-labelledby="tab-graph"
+            hidden={tab !== "graph"}
+          >
+            {repoGraph.isLoading && <div className="muted">Loading graph…</div>}
+            {repoGraph.error && (
+              <div className="error">{String(repoGraph.error)}</div>
+            )}
+            {repoGraph.data && (
+              <GraphView
+                projection={repoGraph.data}
+                highlighted={highlighted}
+                onSelect={onSelect}
+              />
+            )}
+            {selected && <div className="selected">selected: {selected}</div>}
+          </div>
+        )}
+
+        <div
+          className="pane dashboard-pane"
+          role="tabpanel"
+          id="panel-dashboard"
+          aria-labelledby="tab-dashboard"
+          hidden={tab !== "dashboard"}
+        >
+          {tab === "dashboard" && (
+            <Dashboard
+              repositoryId={repoId}
+              indexedCommit={status.data?.indexed_commit}
+            />
+          )}
         </div>
       </main>
     </div>

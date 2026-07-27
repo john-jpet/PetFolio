@@ -67,6 +67,54 @@ export interface Projection {
   root_id?: string;
 }
 
+export interface TypeCount {
+  type: string;
+  count: number;
+  /** Not owned by this repository — shared with every other one that reaches it. */
+  shared?: boolean;
+}
+
+export interface GraphInventory {
+  scope: string;
+  scope_id: string;
+  node_types: TypeCount[];
+  edge_types: TypeCount[];
+  total_nodes: number;
+  total_edges: number;
+  indexed_commit?: string;
+}
+
+/** What the server allows this client on the question path. */
+export interface ChatQuota {
+  limit?: number;
+  remaining?: number;
+}
+
+/** Thrown when the server refuses a question because of a rate limit. */
+export class RateLimitError extends Error {
+  readonly retryAfterSeconds: number;
+  readonly reason: string;
+  readonly limitPerDay?: number;
+  readonly remaining?: number;
+
+  constructor(
+    message: string,
+    info: {
+      retryAfterSeconds: number;
+      reason: string;
+      limitPerDay?: number;
+      remaining?: number;
+    },
+  ) {
+    super(message);
+    this.name = "RateLimitError";
+    this.retryAfterSeconds = info.retryAfterSeconds;
+    this.reason = info.reason;
+    this.limitPerDay = info.limitPerDay;
+    this.remaining = info.remaining;
+  }
+}
+
 export interface Citation {
   evidence_id: string;
   repository: string;
@@ -117,6 +165,13 @@ export interface ChatResponse {
   };
 }
 
+/** Narrows an unknown/absent numeric field without turning null into 0. */
+function numberOrUndefined(v: unknown): number | undefined {
+  if (v === null || v === undefined || v === "") return undefined;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : undefined;
+}
+
 async function get<T>(path: string): Promise<T> {
   const res = await fetch(path);
   if (!res.ok) {
@@ -163,11 +218,49 @@ export const api = {
       `/api/v1/entities/${encodeURIComponent(entityId)}/neighbors?depth=${depth}&limit=${limit}`,
     ),
 
-  chat: (question: string, repositoryId?: string) =>
-    post<ChatResponse>("/api/v1/chat", {
-      question,
-      repository_id: repositoryId,
-    }),
+  graphInventory: (id: string) =>
+    get<GraphInventory>(`/api/v1/repositories/${id}/graph-inventory`),
+
+  /**
+   * Asks a question. Handled separately from `post` because the rate limit is
+   * part of this endpoint's contract: a refusal carries how long to wait, and
+   * an accepted request reports what is left of the allowance.
+   */
+  chat: async (
+    question: string,
+    repositoryId?: string,
+  ): Promise<{ response: ChatResponse; quota: ChatQuota }> => {
+    const res = await fetch("/api/v1/chat", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ question, repository_id: repositoryId }),
+    });
+
+    if (res.status === 429) {
+      const body = await res.json().catch(() => ({}) as Record<string, unknown>);
+      throw new RateLimitError(
+        typeof body.error === "string" ? body.error : "Rate limit reached.",
+        {
+          retryAfterSeconds: Number(body.retry_after_seconds) || 1,
+          reason: typeof body.reason === "string" ? body.reason : "",
+          limitPerDay: numberOrUndefined(body.limit_per_day),
+          remaining: numberOrUndefined(body.remaining),
+        },
+      );
+    }
+    if (!res.ok) {
+      const text = await res.text();
+      throw new Error(`${res.status} ${res.statusText}: ${text.slice(0, 200)}`);
+    }
+
+    return {
+      response: (await res.json()) as ChatResponse,
+      quota: {
+        limit: numberOrUndefined(res.headers.get("X-RateLimit-Limit")),
+        remaining: numberOrUndefined(res.headers.get("X-RateLimit-Remaining")),
+      },
+    };
+  },
 
   sync: (id: string) =>
     post<unknown>(`/api/v1/repositories/${id}/sync`, { wait: false }),

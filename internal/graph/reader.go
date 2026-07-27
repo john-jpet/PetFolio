@@ -232,7 +232,9 @@ func (r *Reader) DeleteRepositoryGraph(ctx context.Context, repositoryID string)
 }
 
 func (r *Reader) read(ctx context.Context, fn func(tx neo4j.ManagedTransaction) error) error {
-	session := r.graph.Session(ctx)
+	// A read session, so the access mode is enforced by Neo4j rather than by
+	// every caller remembering to use ExecuteRead.
+	session := r.graph.ReadSession(ctx)
 	defer func() { _ = session.Close(ctx) }()
 
 	_, err := session.ExecuteRead(ctx, func(tx neo4j.ManagedTransaction) (any, error) {

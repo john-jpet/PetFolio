@@ -35,10 +35,27 @@ func (n *Neo4j) Ping(ctx context.Context) error {
 	return n.Driver.VerifyConnectivity(ctx)
 }
 
-// Session opens a session bound to the default database.
+// Session opens a read-write session bound to the default database.
+//
+// Reserved for the indexing path. Anything serving a user request should use
+// ReadSession instead.
 func (n *Neo4j) Session(ctx context.Context) neo4j.SessionWithContext {
 	return n.Driver.NewSession(ctx, neo4j.SessionConfig{
 		AccessMode: neo4j.AccessModeWrite,
+	})
+}
+
+// ReadSession opens a session that cannot write.
+//
+// The access mode is enforced by Neo4j, not by convention: a write inside a
+// read session is rejected server-side with a Neo.ClientError.Statement error,
+// including from an auto-commit query that never goes through ExecuteRead. That
+// makes it the guarantee behind the query paths a user's question reaches —
+// asking a question must never mutate the graph it is asking about (spec
+// §22.3). In a cluster it also routes to a follower rather than the leader.
+func (n *Neo4j) ReadSession(ctx context.Context) neo4j.SessionWithContext {
+	return n.Driver.NewSession(ctx, neo4j.SessionConfig{
+		AccessMode: neo4j.AccessModeRead,
 	})
 }
 

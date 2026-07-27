@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/joho/godotenv"
 )
@@ -47,6 +48,13 @@ type Config struct {
 
 	WebhookSecret string
 	SmeeURL       string
+
+	// ChatRequestsPerDay and ChatCooldown bound what one client can spend on
+	// the question path — the only surface that calls a paid model and the
+	// only one an unauthenticated caller can drive in a loop. Either may be
+	// set to zero to disable that half of the limit.
+	ChatRequestsPerDay int
+	ChatCooldown       time.Duration
 
 	EmbeddingModel string
 	EmbeddingDim   int
@@ -87,6 +95,9 @@ func Load() (*Config, error) {
 
 		WebhookSecret: os.Getenv("GITHUB_WEBHOOK_SECRET"),
 		SmeeURL:       os.Getenv("SMEE_URL"),
+
+		ChatRequestsPerDay: envIntOr("CHAT_REQUESTS_PER_DAY", 10),
+		ChatCooldown:       time.Duration(envIntOr("CHAT_COOLDOWN_SECONDS", 10)) * time.Second,
 
 		EmbeddingModel: envOr("EMBEDDING_MODEL", "all-MiniLM-L6-v2"),
 		EmbeddingDim:   envIntOr("EMBEDDING_DIM", 384),
@@ -158,6 +169,8 @@ func (c *Config) LogValue() slog.Value {
 		slog.String("embedding_model", c.EmbeddingModel),
 		slog.String("models_dir", c.ModelsDir),
 		slog.Int("embedding_dim", c.EmbeddingDim),
+		slog.Int("chat_requests_per_day", c.ChatRequestsPerDay),
+		slog.Duration("chat_cooldown", c.ChatCooldown),
 		slog.Bool("github_token_set", c.GitHubToken != ""),
 		slog.Bool("anthropic_key_set", c.AnthropicAPIKey != ""),
 		slog.Bool("webhook_secret_set", c.WebhookSecret != ""),

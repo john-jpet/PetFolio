@@ -76,6 +76,15 @@ func (s *Server) Routes() http.Handler {
 	r := gin.New()
 	r.Use(gin.Recovery())
 
+	// Do not believe X-Forwarded-For. Gin trusts every proxy by default, which
+	// would let a caller pick their own client IP with one header — and the
+	// client IP is what the chat rate limit is keyed on, so trusting it would
+	// make the limit opt-in for anyone who reads this file. Deployments behind
+	// a real proxy should set this to that proxy's address.
+	if err := r.SetTrustedProxies(nil); err != nil {
+		slog.Error("configuring trusted proxies", "err", err)
+	}
+
 	// Webhooks sit outside /api/v1: the path is registered with GitHub and
 	// should not move when the API version does.
 	r.POST("/webhooks/github", s.handleGitHubWebhook)
@@ -91,6 +100,7 @@ func (s *Server) Routes() http.Handler {
 		v1.GET("/repositories/:id/sync-status", s.handleSyncStatus)
 		v1.POST("/repositories/:id/sync", s.handleSync)
 		v1.GET("/repositories/:id/graph-stats", s.handleGraphStats)
+		v1.GET("/repositories/:id/graph-inventory", s.handleGraphInventory)
 		v1.GET("/repositories/:id/search", s.handleSearch)
 		v1.POST("/repositories/:id/retrieve", s.handleRetrieve)
 		v1.POST("/chat", s.handleChat)
@@ -402,6 +412,26 @@ func (s *Server) handleGraphStats(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"repository": repo.FullName(), "graph": stats})
 }
 
+// handleGraphInventory censuses every node and relationship type in one
+// repository's scope, for the dashboard.
+func (s *Server) handleGraphInventory(c *gin.Context) {
+	repo, err := s.reg.Get(c.Request.Context(), c.Param("id"))
+	if err != nil {
+		s.respondRepoError(c, err)
+		return
+	}
+	inv, err := s.reader.GraphInventory(c.Request.Context(), indexer.RepositoryGraphID(repo))
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	inv.Scope = repo.FullName()
+	if repo.IndexedCommit != nil {
+		inv.IndexedCommit = *repo.IndexedCommit
+	}
+	c.JSON(http.StatusOK, inv)
+}
+
 // handleSearch runs hybrid retrieval over a repository (spec §22.4).
 func (s *Server) handleSearch(c *gin.Context) {
 	query := strings.TrimSpace(c.Query("q"))
@@ -492,6 +522,75 @@ type chatRequest struct {
 //
 // If answer generation fails, the retrieved evidence is still returned with a
 // 200: the graph remains useful without the LLM (spec §28.6).
+// allowChatRequest applies the per-client question allowance, writing the 429
+// itself when the request is refused. It reports whether the caller may go on.
+//
+// Asking a question is the only operation that spends model credit, and the
+// endpoint is unauthenticated, so the limit is what stands between a loop and
+// the bill. Clients are identified by IP — the best available identity until
+// the API grows accounts, and the reason Routes refuses to trust
+// X-Forwarded-For.
+func (s *Server) allowChatRequest(c *gin.Context) bool {
+	policy := store.RateLimitPolicy{
+		PerDay:   s.cfg.ChatRequestsPerDay,
+		Cooldown: s.cfg.ChatCooldown,
+	}
+
+	decision, err := s.pg.AllowChatRequest(c.Request.Context(), c.ClientIP(), policy)
+	if err != nil {
+		// Fail closed. A limiter that opens when its own storage misbehaves is
+		// not a limit, and chat cannot serve a useful answer without Postgres
+		// anyway — its evidence lives there.
+		slog.Error("chat rate limit check failed", "err", err)
+		c.JSON(http.StatusServiceUnavailable, gin.H{
+			"error": "rate limiting is unavailable; please try again shortly",
+		})
+		return false
+	}
+
+	if policy.PerDay > 0 {
+		c.Header("X-RateLimit-Limit", strconv.Itoa(policy.PerDay))
+		if decision.Remaining >= 0 {
+			c.Header("X-RateLimit-Remaining", strconv.Itoa(decision.Remaining))
+		}
+	}
+	if decision.Allowed {
+		return true
+	}
+
+	// Round up: a Retry-After of 0 invites an immediate retry that cannot work.
+	retry := int((decision.RetryAfter + time.Second - 1) / time.Second)
+	if retry < 1 {
+		retry = 1
+	}
+	c.Header("Retry-After", strconv.Itoa(retry))
+
+	message := fmt.Sprintf("Questions are limited to one every %s. Try again in %ds.",
+		policy.Cooldown, retry)
+	if decision.Reason == store.RateLimitReasonQuota {
+		message = fmt.Sprintf(
+			"Daily question limit reached (%d per day). The allowance resets in %s.",
+			policy.PerDay, roundedWait(decision.RetryAfter))
+	}
+
+	c.JSON(http.StatusTooManyRequests, gin.H{
+		"error":               message,
+		"reason":              decision.Reason,
+		"retry_after_seconds": retry,
+		"limit_per_day":       policy.PerDay,
+		"remaining":           decision.Remaining,
+	})
+	return false
+}
+
+// roundedWait renders a wait for a human, without spurious precision.
+func roundedWait(d time.Duration) string {
+	if d >= time.Hour {
+		return d.Round(time.Minute).String()
+	}
+	return d.Round(time.Second).String()
+}
+
 func (s *Server) handleChat(c *gin.Context) {
 	var req chatRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
@@ -504,6 +603,12 @@ func (s *Server) handleChat(c *gin.Context) {
 	}
 
 	ctx := c.Request.Context()
+
+	// Applied before retrieval or any model call, and after input validation so
+	// a malformed request cannot burn a client's allowance.
+	if !s.allowChatRequest(c) {
+		return
+	}
 
 	// With one repository registered, default to it rather than demanding an ID.
 	repoID := req.RepositoryID
