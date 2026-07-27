@@ -66,7 +66,7 @@ GitHub ──webhook──> /webhooks/github ──> debounce ──> repository
                                                     ▼
                                     LLM gateway (mock by default) + citation validation
                                                     ▼
-                                          React + Cytoscape frontend
+                                         React + vis-network frontend
 ```
 
 **Two stores, deliberately.** Neo4j is the structural source of truth for

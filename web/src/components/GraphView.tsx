@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
-import cytoscape, { type Core, type ElementDefinition } from "cytoscape";
-import { api, type Projection } from "../api";
+import { DataSet } from "vis-data";
+import { Network, type Edge, type Node, type Options } from "vis-network";
+import { api, type Projection, type ProjectionEdge, type ProjectionNode } from "../api";
 
 interface Props {
   projection: Projection;
@@ -9,16 +10,25 @@ interface Props {
   onSelect?: (entityId: string, label: string) => void;
 }
 
-/** Node shape encodes entity type. */
+const BORDER = "#0f172a";
+const UNCERTAIN_BORDER = "#f59e0b";
+const HIGHLIGHT_BORDER = "#fbbf24";
+const LABEL = "#e2e8f0";
+
+/**
+ * Node shape encodes entity type. Only vis-network shapes that draw their
+ * label outside the node are used, so the label stays legible at small sizes
+ * and `size` keeps scaling the glyph itself.
+ */
 function shapeFor(type: string): string {
   switch (type) {
     case "repository":
-      return "round-rectangle";
+      return "star";
     case "package":
     case "directory":
-      return "rectangle";
+      return "square";
     case "file":
-      return "round-rectangle";
+      return "dot";
     case "interface":
       return "diamond";
     case "struct":
@@ -26,8 +36,10 @@ function shapeFor(type: string): string {
       return "hexagon";
     case "method":
       return "triangle";
+    case "function":
+      return "triangleDown";
     default:
-      return "ellipse";
+      return "dot";
   }
 }
 
@@ -54,161 +66,167 @@ function colorFor(type: string): string {
   }
 }
 
+function edgeColorFor(type: string, uncertain: boolean): string {
+  switch (type) {
+    case "CALLS":
+      return "#0ea5e9";
+    case "IMPLEMENTS":
+      return "#a855f7";
+    default:
+      return uncertain ? "#78716c" : "#475569";
+  }
+}
+
+function nodeTitle(n: ProjectionNode): string {
+  const parts = [`${n.label} · ${n.type}`];
+  if (n.path) parts.push(n.path);
+  parts.push(`confidence ${n.confidence.toFixed(2)}`);
+  if (n.inferred) parts.push("inferred");
+  if (n.stale) parts.push("stale");
+  return parts.join("\n");
+}
+
+function toNode(n: ProjectionNode, highlighted: boolean): Node {
+  // Low confidence gets a dashed border in addition to a shape cue, so the
+  // signal survives for colour-blind viewers (spec §24.4).
+  const uncertain = n.confidence < 0.8;
+  const background = colorFor(n.type);
+  return {
+    id: n.id,
+    label: n.label,
+    shape: shapeFor(n.type),
+    size: 10 + Math.min(14, (n.size ?? 0) / 3),
+    borderWidth: highlighted ? 4 : 2,
+    borderWidthSelected: highlighted ? 4 : 3,
+    color: {
+      background,
+      border: highlighted
+        ? HIGHLIGHT_BORDER
+        : uncertain
+          ? UNCERTAIN_BORDER
+          : BORDER,
+      highlight: { background, border: HIGHLIGHT_BORDER },
+      hover: { background, border: HIGHLIGHT_BORDER },
+    },
+    shapeProperties: { borderDashes: uncertain ? [4, 3] : false },
+    font: {
+      color: highlighted ? HIGHLIGHT_BORDER : LABEL,
+      size: highlighted ? 12 : 9,
+    },
+    title: nodeTitle(n),
+  };
+}
+
+function toEdge(e: ProjectionEdge): Edge {
+  // Uncertain edges must not read as fact (spec §36.2), so resolution drives
+  // line style, not just colour.
+  const uncertain = e.resolution === "probable" || e.confidence < 0.8;
+  const color = edgeColorFor(e.type, uncertain);
+  return {
+    id: e.id,
+    from: e.source,
+    to: e.target,
+    width: 1.4,
+    dashes: uncertain ? [5, 4] : false,
+    color: { color, highlight: color, hover: color, opacity: 1 },
+    arrows: { to: { enabled: true, scaleFactor: 0.6, type: "triangle" } },
+    title: `${e.type} · confidence ${e.confidence.toFixed(2)}`,
+  };
+}
+
+const OPTIONS: Options = {
+  autoResize: true,
+  nodes: { labelHighlightBold: false },
+  edges: { smooth: { enabled: true, type: "dynamic", roundness: 0.5 } },
+  interaction: {
+    hover: true,
+    tooltipDelay: 200,
+    hideEdgesOnDrag: false,
+    // zoomSpeed is deliberately left at its default: overriding it makes zoom
+    // behave inconsistently across mice.
+  },
+  physics: {
+    solver: "forceAtlas2Based",
+    forceAtlas2Based: {
+      gravitationalConstant: -70,
+      centralGravity: 0.008,
+      springLength: 90,
+      springConstant: 0.09,
+      avoidOverlap: 0.4,
+    },
+    stabilization: { enabled: true, iterations: 400, fit: true },
+  },
+};
+
 export function GraphView({ projection, highlighted = [], onSelect }: Props) {
   const containerRef = useRef<HTMLDivElement>(null);
-  const cyRef = useRef<Core | null>(null);
+  const networkRef = useRef<Network | null>(null);
+  const nodesRef = useRef<DataSet<Node> | null>(null);
+  const edgesRef = useRef<DataSet<Edge> | null>(null);
   const [expanding, setExpanding] = useState<string | null>(null);
 
   useEffect(() => {
     if (!containerRef.current) return;
 
-    const elements: ElementDefinition[] = [
-      ...projection.nodes.map((n) => ({
-        data: {
-          id: n.id,
-          label: n.label,
-          type: n.type,
-          confidence: n.confidence,
-          size: n.size ?? 0,
-          highlighted: highlighted.includes(n.id) ? 1 : 0,
-        },
-      })),
-      ...projection.edges.map((e) => ({
-        data: {
-          id: e.id,
-          source: e.source,
-          target: e.target,
-          type: e.type,
-          confidence: e.confidence,
-          // Uncertain edges must not read as fact (spec §36.2), so resolution
-          // drives line style, not just colour.
-          uncertain: e.resolution === "probable" || e.confidence < 0.8 ? 1 : 0,
-        },
-      })),
-    ];
+    const nodes = new DataSet<Node>(
+      projection.nodes.map((n) => toNode(n, highlighted.includes(n.id))),
+    );
+    const edges = new DataSet<Edge>(projection.edges.map(toEdge));
 
-    const cy = cytoscape({
-      container: containerRef.current,
-      elements,
-      style: [
-        {
-          selector: "node",
-          style: {
-            label: "data(label)",
-            "font-size": "9px",
-            "text-valign": "bottom",
-            "text-margin-y": 4,
-            "text-wrap": "ellipsis",
-            "text-max-width": "110px",
-            color: "#e2e8f0",
-            shape: (n: any) => shapeFor(n.data("type")) as any,
-            "background-color": (n: any) => colorFor(n.data("type")) as any,
-            width: (n: any) => 18 + Math.min(26, (n.data("size") || 0) / 2),
-            height: (n: any) => 18 + Math.min(26, (n.data("size") || 0) / 2),
-            "border-width": 2,
-            "border-color": "#0f172a",
-          },
-        },
-        {
-          // Low confidence gets a dashed border in addition to a shape cue, so
-          // the signal survives for colour-blind viewers (spec §24.4).
-          selector: "node[confidence < 0.8]",
-          style: { "border-style": "dashed", "border-color": "#f59e0b" },
-        },
-        {
-          selector: "node[highlighted = 1]",
-          style: {
-            "border-width": 4,
-            "border-color": "#fbbf24",
-            "font-weight": "bold",
-            "font-size": "11px",
-          },
-        },
-        {
-          selector: "edge",
-          style: {
-            width: 1.4,
-            "line-color": "#475569",
-            "target-arrow-color": "#475569",
-            "target-arrow-shape": "triangle",
-            "arrow-scale": 0.8,
-            "curve-style": "bezier",
-          },
-        },
-        {
-          selector: "edge[uncertain = 1]",
-          style: { "line-style": "dashed", "line-color": "#78716c" },
-        },
-        {
-          selector: "edge[type = 'CALLS']",
-          style: { "line-color": "#0ea5e9", "target-arrow-color": "#0ea5e9" },
-        },
-        {
-          selector: "edge[type = 'IMPLEMENTS']",
-          style: { "line-color": "#a855f7", "target-arrow-color": "#a855f7" },
-        },
-      ],
-      layout: {
-        name: "cose",
-        animate: false,
-        nodeRepulsion: () => 9000,
-        idealEdgeLength: () => 90,
-        padding: 24,
-      } as any,
-      // wheelSensitivity is deliberately left at its default: Cytoscape warns
-      // that overriding it makes zoom behave inconsistently across mice.
+    const network = new Network(
+      containerRef.current,
+      { nodes, edges },
+      OPTIONS,
+    );
+
+    networkRef.current = network;
+    nodesRef.current = nodes;
+    edgesRef.current = edges;
+
+    // Physics only runs to lay the graph out. Freezing it afterwards keeps the
+    // view stable while panning, dragging or expanding.
+    network.on("stabilizationIterationsDone", () => {
+      network.setOptions({ physics: { enabled: false } });
     });
 
-    cyRef.current = cy;
-
-    cy.on("tap", "node", (evt) => {
-      const node = evt.target;
-      onSelect?.(node.id(), node.data("label"));
+    network.on("click", (params: { nodes: string[] }) => {
+      const id = params.nodes[0];
+      if (!id) return;
+      const node = nodes.get(id);
+      if (node) onSelect?.(id, String(node.label ?? id));
     });
 
     // Progressive expansion (spec §24.3): double-click pulls in neighbours
     // rather than rendering the whole graph up front.
-    cy.on("dbltap", "node", async (evt) => {
-      const id = evt.target.id();
+    network.on("doubleClick", async (params: { nodes: string[] }) => {
+      const id = params.nodes[0];
+      if (!id) return;
       setExpanding(id);
       try {
         const sub = await api.neighbors(id, 1, 40);
-        cy.batch(() => {
-          for (const n of sub.nodes) {
-            if (cy.getElementById(n.id).empty()) {
-              cy.add({
-                data: {
-                  id: n.id,
-                  label: n.label,
-                  type: n.type,
-                  confidence: n.confidence,
-                  size: n.size ?? 0,
-                  highlighted: 0,
-                },
-              });
-            }
-          }
-          for (const e of sub.edges) {
-            if (
-              cy.getElementById(e.id).empty() &&
-              !cy.getElementById(e.source).empty() &&
-              !cy.getElementById(e.target).empty()
-            ) {
-              cy.add({
-                data: {
-                  id: e.id,
-                  source: e.source,
-                  target: e.target,
-                  type: e.type,
-                  confidence: e.confidence,
-                  uncertain:
-                    e.resolution === "probable" || e.confidence < 0.8 ? 1 : 0,
-                },
-              });
-            }
-          }
-        });
-        cy.layout({ name: "cose", animate: false, padding: 24 } as any).run();
+        const newNodes = sub.nodes
+          .filter((n) => !nodes.get(n.id))
+          .map((n) => toNode(n, highlighted.includes(n.id)));
+        nodes.add(newNodes);
+
+        const newEdges = sub.edges
+          .filter(
+            (e) =>
+              !edges.get(e.id) &&
+              Boolean(nodes.get(e.source)) &&
+              Boolean(nodes.get(e.target)),
+          )
+          .map(toEdge);
+        edges.add(newEdges);
+
+        if (newNodes.length > 0 || newEdges.length > 0) {
+          // Re-run physics for the additions only; the handler above freezes it
+          // again once the layout settles.
+          network.setOptions({
+            physics: { enabled: true, stabilization: { fit: false } },
+          });
+          network.stabilize();
+        }
       } catch {
         // Expansion is best-effort; the existing view stays usable.
       } finally {
@@ -217,8 +235,10 @@ export function GraphView({ projection, highlighted = [], onSelect }: Props) {
     });
 
     return () => {
-      cy.destroy();
-      cyRef.current = null;
+      network.destroy();
+      networkRef.current = null;
+      nodesRef.current = null;
+      edgesRef.current = null;
     };
     // `highlighted` is deliberately NOT a dependency. Including it rebuilt the
     // entire graph — full teardown, re-layout, lost pan and zoom — every time
@@ -231,19 +251,46 @@ export function GraphView({ projection, highlighted = [], onSelect }: Props) {
   // graph to the cited entity without discarding the user's current view
   // (spec §23.6).
   useEffect(() => {
-    const cy = cyRef.current;
-    if (!cy) return;
+    const network = networkRef.current;
+    const nodes = nodesRef.current;
+    if (!network || !nodes) return;
 
-    cy.batch(() => {
-      cy.nodes().forEach((n) => {
-        n.data("highlighted", highlighted.includes(n.id()) ? 1 : 0);
+    const updates: Node[] = [];
+    nodes.forEach((node) => {
+      const id = String(node.id);
+      const on = highlighted.includes(id);
+      const wasOn = node.borderWidth === 4;
+      if (on === wasOn) return;
+      updates.push({
+        id,
+        borderWidth: on ? 4 : 2,
+        borderWidthSelected: on ? 4 : 3,
+        color: {
+          ...(typeof node.color === "object" ? node.color : {}),
+          border: on
+            ? HIGHLIGHT_BORDER
+            : node.shapeProperties?.borderDashes
+              ? UNCERTAIN_BORDER
+              : BORDER,
+        },
+        font: {
+          color: on ? HIGHLIGHT_BORDER : LABEL,
+          size: on ? 12 : 9,
+        },
       });
     });
+    if (updates.length > 0) nodes.update(updates);
 
     if (highlighted.length === 0) return;
-    const targets = cy.nodes().filter((n) => highlighted.includes(n.id()));
+    const targets = highlighted.filter((id) => nodes.get(id));
     if (targets.length > 0) {
-      cy.animate({ fit: { eles: targets, padding: 80 }, duration: 300 });
+      network.fit({
+        // A single cited entity has a zero-size bounding box, so without a cap
+        // the fit would zoom in until it is the only thing on screen.
+        nodes: targets,
+        maxZoomLevel: 1,
+        animation: { duration: 300, easingFunction: "easeInOutQuad" },
+      });
     }
   }, [highlighted]);
 

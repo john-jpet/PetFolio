@@ -367,13 +367,13 @@ The LLM receives only this selected evidence.
 * React
 * TypeScript
 * Vite or Next.js
-* Cytoscape.js
+* vis-network
 * TanStack Query
 * React Router
 * Tailwind CSS or CSS Modules
 * React Flow only for curated architecture diagrams
 
-Cytoscape.js should be the primary graph-rendering system because the product centers on arbitrary graph exploration.
+vis-network should be the primary graph-rendering system because the product centers on arbitrary graph exploration.
 
 React Flow may be used for intentionally arranged subsystem or architecture views, but not as the general-purpose knowledge-graph renderer.
 
