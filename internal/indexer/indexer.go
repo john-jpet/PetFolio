@@ -44,26 +44,27 @@ func New(cfg *config.Config, reg *registry.Registry, w *graph.Writer, r *graph.R
 
 // Stats summarizes one indexing run (spec §30.2).
 type Stats struct {
-	FilesSeen       int           `json:"files_seen"`
-	FilesIndexed    int           `json:"files_indexed"`
-	FilesSkipped    int           `json:"files_skipped"`
-	FilesFailed     int           `json:"files_failed"`
-	FilesRemoved    int           `json:"files_removed"`
-	SymbolsNew      int           `json:"symbols_new"`
-	SymbolsMatched  int           `json:"symbols_matched"`
-	SymbolsRemoved  int           `json:"symbols_removed"`
-	Renames         int           `json:"renames"`
-	Ambiguous       int           `json:"ambiguous_renames"`
-	CallsResolved   int           `json:"calls_resolved"`
-	CallsTotal      int           `json:"calls_total"`
-	Implements      int           `json:"implements_edges"`
-	Documents       int           `json:"documents"`
-	DocSections     int           `json:"doc_sections"`
-	DocChunks       int           `json:"doc_chunks"`
-	SearchIndexed   int           `json:"search_indexed"`
-	SearchUnchanged int           `json:"search_unchanged"`
-	SyntaxErrors    int           `json:"syntax_errors"`
-	Duration        time.Duration `json:"duration_ns"`
+	FilesSeen       int            `json:"files_seen"`
+	FilesIndexed    int            `json:"files_indexed"`
+	FilesSkipped    int            `json:"files_skipped"`
+	FilesFailed     int            `json:"files_failed"`
+	FilesRemoved    int            `json:"files_removed"`
+	SymbolsNew      int            `json:"symbols_new"`
+	SymbolsMatched  int            `json:"symbols_matched"`
+	SymbolsRemoved  int            `json:"symbols_removed"`
+	Renames         int            `json:"renames"`
+	Ambiguous       int            `json:"ambiguous_renames"`
+	CallsResolved   int            `json:"calls_resolved"`
+	CallsTotal      int            `json:"calls_total"`
+	Implements      int            `json:"implements_edges"`
+	Documents       int            `json:"documents"`
+	DocSections     int            `json:"doc_sections"`
+	DocChunks       int            `json:"doc_chunks"`
+	SearchIndexed   int            `json:"search_indexed"`
+	SearchUnchanged int            `json:"search_unchanged"`
+	SyntaxErrors    int            `json:"syntax_errors"`
+	FilesByLanguage map[string]int `json:"files_by_language,omitempty"`
+	Duration        time.Duration  `json:"duration_ns"`
 	// FileErrors records per-file failures without failing the run (spec §28.3).
 	FileErrors map[string]string `json:"file_errors,omitempty"`
 }
@@ -110,17 +111,18 @@ func (ix *Indexer) IndexCommit(ctx context.Context, repo *registry.Repository, c
 	}
 	stats.FilesSeen = len(entries)
 
-	goParser, err := parser.NewGoParser()
+	parsers, err := parser.NewSet()
 	if err != nil {
 		return nil, err
 	}
-	defer goParser.Close()
+	defer parsers.Close()
 
 	// Accumulated across files, applied after every file exists so cross-file
 	// references can resolve (spec §10.1).
 	var allCalls []parser.Call
 	var searchDocs []search.Document
 	var interfaces []interfaceDecl
+	byLanguage := map[string]int{}
 	methodsByReceiver := map[string][]string{}
 	var indexedFileIDs []string
 
@@ -136,14 +138,14 @@ func (ix *Indexer) IndexCommit(ctx context.Context, repo *registry.Repository, c
 			stats.FilesSkipped++
 			continue
 		}
-		if lang != parser.LanguageGo {
-			// Markdown is handled by the documentation pass below, so it is
-			// neither skipped nor counted here — counting it in both passes
-			// would make files_skipped + files_indexed exceed files_seen.
+		if lang == parser.LanguageMarkdown {
+			// Handled by the documentation pass below, so it is neither
+			// skipped nor counted here — counting it in both passes would make
+			// files_skipped + files_indexed exceed files_seen.
 			continue
 		}
 
-		pf, err := goParser.Parse(entry.Path, content)
+		pf, err := parsers.Parse(lang, entry.Path, content)
 		if err != nil {
 			// One bad file must not fail the repository sync (spec §28.3).
 			stats.FilesFailed++
@@ -163,6 +165,7 @@ func (ix *Indexer) IndexCommit(ctx context.Context, repo *registry.Repository, c
 			continue
 		}
 		stats.FilesIndexed++
+		byLanguage[string(lang)]++
 		indexedFileIDs = append(indexedFileIDs, fileID)
 		searchDocs = append(searchDocs, fileSearchDocs...)
 
@@ -244,10 +247,13 @@ func (ix *Indexer) IndexCommit(ctx context.Context, repo *registry.Repository, c
 		log.Warn("search indexing failed; graph is still correct", "err", err)
 	}
 
-	if err := ix.reg.SetParserVersion(ctx, repo.ID, string(parser.LanguageGo), goParser.Version()); err != nil {
-		log.Warn("recording parser version", "err", err)
+	for lang, version := range parsers.Versions() {
+		if err := ix.reg.SetParserVersion(ctx, repo.ID, lang, version); err != nil {
+			log.Warn("recording parser version", "lang", lang, "err", err)
+		}
 	}
 
+	stats.FilesByLanguage = byLanguage
 	stats.Duration = time.Since(started)
 	log.Info("index complete",
 		"files_indexed", stats.FilesIndexed, "files_skipped", stats.FilesSkipped,

@@ -206,9 +206,16 @@ func (r *Reader) DeleteRepositoryGraph(ctx context.Context, repositoryID string)
 
 	_, err := session.ExecuteWrite(ctx, func(tx neo4j.ManagedTransaction) (any, error) {
 		// Batched so a large repository does not build one enormous transaction.
+		//
+		// The Repository node has to be matched by `id`: it is the one node in
+		// its own subgraph that carries no repositoryId, so matching on that
+		// property alone leaves the root behind. A rebuild hides the omission by
+		// merging the node straight back, but a deregistration leaves an orphan
+		// repository in the graph with no registry row to reach it.
 		for {
 			res, err := tx.Run(ctx, `
-				MATCH (n {repositoryId: $repositoryId})
+				MATCH (n)
+				WHERE n.repositoryId = $repositoryId OR n.id = $repositoryId
 				WITH n LIMIT 10000
 				DETACH DELETE n
 				RETURN count(n) AS deleted`,
@@ -232,7 +239,9 @@ func (r *Reader) DeleteRepositoryGraph(ctx context.Context, repositoryID string)
 }
 
 func (r *Reader) read(ctx context.Context, fn func(tx neo4j.ManagedTransaction) error) error {
-	session := r.graph.Session(ctx)
+	// A read session, so the access mode is enforced by Neo4j rather than by
+	// every caller remembering to use ExecuteRead.
+	session := r.graph.ReadSession(ctx)
 	defer func() { _ = session.Close(ctx) }()
 
 	_, err := session.ExecuteRead(ctx, func(tx neo4j.ManagedTransaction) (any, error) {

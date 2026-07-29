@@ -200,6 +200,7 @@ target commit, and processed under a repository lock.
 | `POST` | `/api/v1/repositories` | Register a repository, start the mirror clone |
 | `GET` | `/api/v1/repositories` | List registered repositories |
 | `GET` | `/api/v1/repositories/:id` | Registry entry |
+| `DELETE` | `/api/v1/repositories/:id` | Deregister: removes the subgraph, the rows and the mirror |
 | `GET` | `/api/v1/repositories/:id/sync-status` | Checkpoint, drift, parser versions, errors |
 | `POST` | `/api/v1/repositories/:id/sync` | Index at the target commit (`{"wait":true}` to block) |
 | `GET` | `/api/v1/repositories/:id/graph-stats` | Node and edge counts by type |
@@ -210,7 +211,14 @@ target commit, and processed under a repository lock.
 | `GET` | `/api/v1/entities/:id/neighbors` | Bounded expansion over an allowlist |
 | `GET` | `/api/v1/views/portfolio/:id` | Repository and package projection |
 | `GET` | `/api/v1/views/code/:id` | File symbols and internal call edges |
+| `GET` | `/api/v1/schema`, `/api/v1/schema/:id` | Every node label and relationship type with counts, layer and description |
+| `GET` | `/api/v1/summary` | Per-repository file, symbol, call and language totals |
+| `GET` | `/api/v1/topology`, `/api/v1/topology/:id` | The whole scoped subgraph, for rendering |
 | `POST` | `/webhooks/github` | Signed push deliveries |
+
+`/topology` takes `?symbols=`, `?docs=` and `?external=` to drop a layer, and
+`?max=` to cap nodes. Omitting the `:id` covers the whole portfolio; supplying
+it scopes to one repository. Both forms are what the UI scope selector drives.
 
 The API exposes **validated projections, not arbitrary Cypher**. Expansion
 depth is clamped, node counts are capped, and relationship types come from an
@@ -295,6 +303,147 @@ a spurious node is visible and cheap to reconcile.
 the retrieved evidence, never from the model — a plausible-looking but invented
 line number cannot reach the user. Unsupported citations are dropped, and the
 answer's confidence is reduced when that happens.
+
+---
+
+## Language coverage
+
+| Language | Adapter | Extracted |
+|---|---|---|
+| Go | tree-sitter | functions, methods, types, constants, calls, implements |
+| TypeScript / JS | tree-sitter | functions, classes, interfaces, types, calls |
+| Python | tree-sitter | functions, classes, methods, calls |
+| C | tree-sitter | functions, structs, enums, typedefs, macros, includes, calls |
+| GDScript | hand-written | script and inner classes, methods, signals, exported vars, resources |
+| ca65 assembly | hand-written | labels, `.proc` routines, constants, `.export`/`.import`, `jsr`/`jmp` edges |
+| Markdown | hand-written | documents, sections, embeddable chunks |
+
+Two of these are deliberately not tree-sitter backed.
+
+**GDScript** has no Go binding for any grammar. Vendoring 1.5 MB of generated C
+to parse thirteen files was the worse trade, and its declarations are strictly
+line-oriented, so a hand-written adapter loses little. It is *not* aliased to
+the Python grammar: `extends Node2D`, `var x := 1`, `signal hit`, `@export` and
+`$NodePath` are all syntax errors in Python, so that route would emit ERROR
+nodes and invented symbols — worse than none, because the graph would then
+assert things that are not true.
+
+**ca65 assembly** was measured before being rejected. The available tree-sitter
+assembly grammar targets GAS/x86; run against real 6502 source it recovered 10
+of 43 labels in one file, 83 of 129 in a second and all 83 in a third. Recall
+that swings between 23% and 100% depending on how many assembler directives a
+file uses is worse than none — the graph would look complete while omitting most
+of a file. The hand-written rule (an identifier at line start followed by a
+colon) *is* the definition of a ca65 label, and matches ground truth exactly on
+all three files.
+
+Recognition is deliberately wider than parsing. C++ and Kotlin are detected so
+that language statistics and exclusion rules are right, but have no adapter yet;
+`PetNES` is 19 C++ files that are counted and skipped.
+
+---
+
+## The interface
+
+Three tabs, sharing one **scope** selector in the header: either a single
+repository or the whole portfolio.
+
+**Ask** puts a question to one repository's graph and answers it from retrieved
+evidence, with citations that resolve to a file and line range at the indexed
+commit. Clicking a citation switches to the Graph tab and focuses that entity,
+because the link would otherwise appear to do nothing. Retrieval is scoped to
+one repository end to end — search, traversal and citation validation all key on
+it — so the portfolio-wide scope says so rather than silently picking one.
+
+**Graph** renders one repository's subgraph with [vis-network][vis]. The
+portfolio-wide view was removed: drawing ten repositories at once resolved into
+clusters but nothing in it could be read, and per-repository totals are what the
+Dashboard is for. Physics
+runs to lay the graph out and is then frozen, so panning and zooming do not
+disturb a settled layout. Dragging a node wakes it again — neighbours follow the
+node under the cursor, and the graph relaxes for a moment after release before
+freezing once more. Panning the canvas deliberately does not wake it. Three toggles drop a layer at a time — `symbols`,
+`docs`, `external` — which is the practical lever on density. The pane is
+mounted on first visit and then kept mounted: unmounting would discard a layout
+that takes seconds to settle along with the user's pan and zoom.
+
+Three things make the layout legible rather than a uniform blob:
+
+- **Containment edges are drawn.** `CONTAINS`, `DEFINES` and `HAS_DOCUMENT`
+  carry the repo→directory→file→symbol skeleton — 56% of all edges. An earlier
+  renderer nested children inside their parent's box, so drawing the arrows too
+  would have doubled every containment relationship; this one has no compound
+  nodes, so omitting them expressed containment *nowhere* and left 47–100% of
+  nodes as unconnected dots. Including them also made the layout **faster**
+  (2,500 nodes settle in ~1.2 s with 3,690 edges, against ~3.5 s with 1,476),
+  because a spanning tree gives the solver structure to converge on instead of
+  a repulsion-dominated soup.
+
+- **Subtrees are seeded per repository.** forceAtlas2 has no notion of
+  disconnected components: it piles them all on the origin, so eleven
+  repositories sharing no edge still landed on top of one another. Every node
+  starts near its repository's anchor on a grid, and physics refines each
+  subtree locally. Unparented external modules are pooled into a single anchor —
+  left alone, 400+ single-node "subtrees" each claim a grid cell and fling the
+  import edges across a canvas orders of magnitude too wide.
+
+- **Unconnected nodes are dropped**, and the count is reported in the footer. A
+  force layout gives an isolated node nothing to settle against, so it drifts to
+  the rim and reads as noise. Anything cited is kept regardless.
+
+Stabilization iterations scale down as the graph grows, because a physics step
+costs roughly linearly in node count and a fixed count that is instant at 50
+nodes takes half a minute at 1000.
+
+**Dashboard** lists every node label and relationship type with its count, the
+graph layer it belongs to, and what it represents — including types that exist
+in the schema but are not yet populated, so the model is visible rather than
+inferred from whatever happens to be present.
+
+Two counts that would otherwise mislead are called out explicitly:
+
+- **Nodes vs label assignments.** Summing the per-type counts gives the larger
+  number, because every symbol carries two labels (`:Symbol` plus `:Function`,
+  `:Struct`, …). A function is one node listed under both. Reporting only the
+  sum would silently double-count every symbol.
+- **Shared types.** `Module` and `Author` deliberately carry no `repositoryId` —
+  an imported module and a commit author are referenced, not owned. Under a
+  repository scope they are reached by traversal instead and flagged `shared`,
+  because counting them by ownership reports zero for a repository that imports
+  dozens.
+
+[vis]: https://visjs.github.io/vis-network/docs/network/
+
+---
+
+## Rate limiting and the read-only question path
+
+Asking a question is the only operation that spends model credit and the only
+one an unauthenticated caller can drive in a loop, so it is bounded.
+
+- **Default 10 questions per UTC day with a 10 s cooldown**, keyed on client IP
+  and configurable via `CHAT_REQUESTS_PER_DAY` and `CHAT_COOLDOWN_SECONDS`.
+  Either may be set to `0` to disable that half.
+- **The decision and the increment are one conditional UPSERT.** Checking first
+  and writing second lets two concurrent requests both read a count below the
+  limit and both proceed — precisely what a limiter exists to stop.
+- **Counters live in Postgres**, so a restart does not hand every client a fresh
+  allowance and several API processes share one budget.
+- **Refusals do not consume quota**, or a client hammering the endpoint could
+  never recover. The 429 reports which limit bit and how long to wait; the UI
+  counts the cooldown down and re-enables itself.
+- It **fails closed** if the limiter itself errors.
+
+`Routes` sets `SetTrustedProxies(nil)`. Gin trusts every proxy by default, which
+would let a caller choose their own client IP with one `X-Forwarded-For` header
+and make the limit opt-in for anyone who reads the source. Deployments behind a
+real proxy must set this to that proxy's address.
+
+Separately, `store.Neo4j` now offers `ReadSession` (`AccessModeRead`) alongside
+`Session`, and the graph reader and traverser use it. Neo4j refuses a write
+server-side in a read session, including from an auto-commit query that never
+goes through `ExecuteRead` — so "asking a question cannot mutate the graph" is
+enforced by the database rather than by every caller remembering to.
 
 ---
 

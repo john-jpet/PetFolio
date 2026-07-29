@@ -6,9 +6,12 @@ import (
 	"strings"
 )
 
-// extensionLanguage maps file extensions to languages. Version 1 only *parses*
-// Go and Markdown; the rest are recognized so language statistics and the
-// exclusion rules are correct ahead of those adapters landing (spec §8.5).
+// extensionLanguage maps file extensions to languages.
+//
+// Recognition is deliberately wider than parsing: an extension listed here but
+// absent from parsableLanguages still counts toward language statistics and
+// obeys the exclusion rules, so the dashboard tells the truth about a
+// repository before its adapter exists (spec §8.5).
 var extensionLanguage = map[string]Language{
 	".go":  LanguageGo,
 	".md":  LanguageMarkdown,
@@ -21,6 +24,11 @@ var extensionLanguage = map[string]Language{
 	".py":  LanguagePython,
 	".c":   LanguageC,
 	".h":   LanguageC,
+	".gd":  LanguageGDScript,
+	// ca65/cc65 6502 assembly, as used by the NES projects. `.inc` is left out
+	// deliberately: it is an include fragment, not a translation unit.
+	".s":   LanguageAssembly,
+	".asm": LanguageAssembly,
 	".cc":  LanguageCPP,
 	".cpp": LanguageCPP,
 	".cxx": LanguageCPP,
@@ -32,8 +40,14 @@ var extensionLanguage = map[string]Language{
 
 // parsableLanguages are the adapters that actually exist today.
 var parsableLanguages = map[Language]bool{
-	LanguageGo:       true,
-	LanguageMarkdown: true,
+	LanguageGo:         true,
+	LanguageMarkdown:   true,
+	LanguageTypeScript: true,
+	LanguageJavaScript: true,
+	LanguagePython:     true,
+	LanguageC:          true,
+	LanguageGDScript:   true,
+	LanguageAssembly:   true,
 }
 
 // excludedDirs are path segments never indexed. Covers dependency trees, build

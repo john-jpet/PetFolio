@@ -10,6 +10,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -76,6 +77,15 @@ func (s *Server) Routes() http.Handler {
 	r := gin.New()
 	r.Use(gin.Recovery())
 
+	// Do not believe X-Forwarded-For. Gin trusts every proxy by default, which
+	// would let a caller pick their own client IP with one header — and the
+	// client IP is what the chat rate limit is keyed on, so trusting it would
+	// make the limit opt-in for anyone who reads this file. Deployments behind
+	// a real proxy should set this to that proxy's address.
+	if err := r.SetTrustedProxies(nil); err != nil {
+		slog.Error("configuring trusted proxies", "err", err)
+	}
+
 	// Webhooks sit outside /api/v1: the path is registered with GitHub and
 	// should not move when the API version does.
 	r.POST("/webhooks/github", s.handleGitHubWebhook)
@@ -88,6 +98,7 @@ func (s *Server) Routes() http.Handler {
 		v1.POST("/repositories", s.handleRegisterRepository)
 		v1.GET("/repositories", s.handleListRepositories)
 		v1.GET("/repositories/:id", s.handleGetRepository)
+		v1.DELETE("/repositories/:id", s.handleDeleteRepository)
 		v1.GET("/repositories/:id/sync-status", s.handleSyncStatus)
 		v1.POST("/repositories/:id/sync", s.handleSync)
 		v1.GET("/repositories/:id/graph-stats", s.handleGraphStats)
@@ -100,6 +111,13 @@ func (s *Server) Routes() http.Handler {
 		v1.GET("/entities/:id/neighbors", s.handleNeighbors)
 		v1.GET("/views/portfolio/:id", s.handlePortfolioView)
 		v1.GET("/views/code/:id", s.handleCodeView)
+
+		// Dashboard and full-topology surfaces.
+		v1.GET("/schema", s.handleSchema)
+		v1.GET("/schema/:id", s.handleSchema)
+		v1.GET("/summary", s.handleRepositorySummaries)
+		v1.GET("/topology", s.handleTopology)
+		v1.GET("/topology/:id", s.handleTopology)
 	}
 	return r
 }
@@ -491,6 +509,75 @@ type chatRequest struct {
 //
 // If answer generation fails, the retrieved evidence is still returned with a
 // 200: the graph remains useful without the LLM (spec §28.6).
+// allowChatRequest applies the per-client question allowance, writing the 429
+// itself when the request is refused. It reports whether the caller may go on.
+//
+// Asking a question is the only operation that spends model credit, and the
+// endpoint is unauthenticated, so the limit is what stands between a loop and
+// the bill. Clients are identified by IP — the best available identity until
+// the API grows accounts, and the reason Routes refuses to trust
+// X-Forwarded-For.
+func (s *Server) allowChatRequest(c *gin.Context) bool {
+	policy := store.RateLimitPolicy{
+		PerDay:   s.cfg.ChatRequestsPerDay,
+		Cooldown: s.cfg.ChatCooldown,
+	}
+
+	decision, err := s.pg.AllowChatRequest(c.Request.Context(), c.ClientIP(), policy)
+	if err != nil {
+		// Fail closed. A limiter that opens when its own storage misbehaves is
+		// not a limit, and chat cannot serve a useful answer without Postgres
+		// anyway — its evidence lives there.
+		slog.Error("chat rate limit check failed", "err", err)
+		c.JSON(http.StatusServiceUnavailable, gin.H{
+			"error": "rate limiting is unavailable; please try again shortly",
+		})
+		return false
+	}
+
+	if policy.PerDay > 0 {
+		c.Header("X-RateLimit-Limit", strconv.Itoa(policy.PerDay))
+		if decision.Remaining >= 0 {
+			c.Header("X-RateLimit-Remaining", strconv.Itoa(decision.Remaining))
+		}
+	}
+	if decision.Allowed {
+		return true
+	}
+
+	// Round up: a Retry-After of 0 invites an immediate retry that cannot work.
+	retry := int((decision.RetryAfter + time.Second - 1) / time.Second)
+	if retry < 1 {
+		retry = 1
+	}
+	c.Header("Retry-After", strconv.Itoa(retry))
+
+	message := fmt.Sprintf("Questions are limited to one every %s. Try again in %ds.",
+		policy.Cooldown, retry)
+	if decision.Reason == store.RateLimitReasonQuota {
+		message = fmt.Sprintf(
+			"Daily question limit reached (%d per day). The allowance resets in %s.",
+			policy.PerDay, roundedWait(decision.RetryAfter))
+	}
+
+	c.JSON(http.StatusTooManyRequests, gin.H{
+		"error":               message,
+		"reason":              decision.Reason,
+		"retry_after_seconds": retry,
+		"limit_per_day":       policy.PerDay,
+		"remaining":           decision.Remaining,
+	})
+	return false
+}
+
+// roundedWait renders a wait for a human, without spurious precision.
+func roundedWait(d time.Duration) string {
+	if d >= time.Hour {
+		return d.Round(time.Minute).String()
+	}
+	return d.Round(time.Second).String()
+}
+
 func (s *Server) handleChat(c *gin.Context) {
 	var req chatRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
@@ -503,6 +590,12 @@ func (s *Server) handleChat(c *gin.Context) {
 	}
 
 	ctx := c.Request.Context()
+
+	// Applied before retrieval or any model call, and after input validation so
+	// a malformed request cannot burn a client's allowance.
+	if !s.allowChatRequest(c) {
+		return
+	}
 
 	// With one repository registered, default to it rather than demanding an ID.
 	repoID := req.RepositoryID
@@ -855,6 +948,134 @@ func (s *Server) syncToTarget(ctx context.Context, repositoryID string, lock *sy
 	slog.Info("checkpoint advanced", "repository", repo.FullName(),
 		"commit", target, "files_indexed", stats.FilesIndexed)
 	return nil
+}
+
+// handleSchema summarizes node labels and relationship types, globally or for
+// one repository.
+func (s *Server) handleSchema(c *gin.Context) {
+	graphID, scopeName := "", ""
+	if id := c.Param("id"); id != "" {
+		repo, err := s.reg.Get(c.Request.Context(), id)
+		if err != nil {
+			s.respondRepoError(c, err)
+			return
+		}
+		graphID = indexer.RepositoryGraphID(repo)
+		scopeName = repo.FullName()
+	}
+
+	summary, err := s.reader.SchemaSummary(c.Request.Context(), graphID)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	// Report the scope as the caller named it. The reader only knows the
+	// internal graph ID, which means nothing to a reader of the dashboard.
+	if scopeName != "" {
+		summary.Scope = scopeName
+	}
+	c.JSON(http.StatusOK, summary)
+}
+
+// handleRepositorySummaries returns per-repository totals for the dashboard.
+func (s *Server) handleRepositorySummaries(c *gin.Context) {
+	summaries, err := s.reader.RepositorySummaries(c.Request.Context())
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	if summaries == nil {
+		summaries = []graphpkg.RepositorySummary{}
+	}
+	c.JSON(http.StatusOK, gin.H{"repositories": summaries, "count": len(summaries)})
+}
+
+// handleTopology returns the full scoped subgraph for rendering.
+//
+// Symbols are included by default: at portfolio scale the whole graph is small
+// enough to draw, and hiding it behind expansion made the view feel empty.
+func (s *Server) handleTopology(c *gin.Context) {
+	opts := graphpkg.TopologyOptions{
+		IncludeSymbols:  true,
+		IncludeDocs:     true,
+		IncludeExternal: true,
+	}
+
+	if id := c.Param("id"); id != "" {
+		repo, err := s.reg.Get(c.Request.Context(), id)
+		if err != nil {
+			s.respondRepoError(c, err)
+			return
+		}
+		opts.RepositoryID = indexer.RepositoryGraphID(repo)
+	}
+	if c.Query("symbols") == "false" {
+		opts.IncludeSymbols = false
+	}
+	if c.Query("docs") == "false" {
+		opts.IncludeDocs = false
+	}
+	if c.Query("external") == "false" {
+		opts.IncludeExternal = false
+	}
+	if v := c.Query("max"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			opts.MaxNodes = n
+		}
+	}
+
+	proj, err := s.reader.Topology(c.Request.Context(), opts)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, proj)
+}
+
+// handleDeleteRepository deregisters a repository and removes everything
+// derived from it: its subgraph, its rows, and its mirror.
+//
+// The order matters. The graph goes first because it is the only store whose
+// cleanup can fail in a way worth reporting — once the registry row is gone the
+// repository is unreachable through the API, and an orphaned subgraph would
+// keep answering queries with no way to remove it.
+func (s *Server) handleDeleteRepository(c *gin.Context) {
+	ctx := c.Request.Context()
+
+	repo, err := s.reg.Get(ctx, c.Param("id"))
+	if err != nil {
+		s.respondRepoError(c, err)
+		return
+	}
+
+	if err := s.reader.DeleteRepositoryGraph(ctx, indexer.RepositoryGraphID(repo)); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{
+			"error": "removing graph: " + err.Error(),
+		})
+		return
+	}
+
+	// Cascades to sync jobs, locks and search documents.
+	if err := s.reg.Delete(ctx, repo.ID); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+
+	// The mirror is a cache, so a failure here is logged rather than returned:
+	// the repository is already deregistered and retrying the call would now
+	// 404. A stale directory costs disk, not correctness.
+	if path := s.cfg.RepoMirrorPath(repo.ID); path != "" {
+		if err := os.RemoveAll(path); err != nil {
+			slog.Error("removing mirror after deregistration",
+				"repository", repo.FullName(), "path", path, "err", err)
+		}
+	}
+
+	slog.Info("repository deregistered", "repository", repo.FullName(), "id", repo.ID)
+	c.JSON(http.StatusOK, gin.H{
+		"deleted":    repo.ID,
+		"repository": repo.FullName(),
+	})
 }
 
 func (s *Server) respondRepoError(c *gin.Context, err error) {

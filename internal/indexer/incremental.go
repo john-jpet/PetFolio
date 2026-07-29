@@ -109,11 +109,11 @@ func (ix *Indexer) IncrementalSync(ctx context.Context, repo *registry.Repositor
 		return stats, nil
 	}
 
-	goParser, err := parser.NewGoParser()
+	parsers, err := parser.NewSet()
 	if err != nil {
 		return nil, err
 	}
-	defer goParser.Close()
+	defer parsers.Close()
 
 	var searchDocs []search.Document
 	var changedFileIDs []string
@@ -152,11 +152,11 @@ func (ix *Indexer) IncrementalSync(ctx context.Context, repo *registry.Repositor
 			stats.FilesSkipped++
 			continue
 		}
-		if lang != parser.LanguageGo {
+		if lang == parser.LanguageMarkdown {
 			continue // documentation handled below
 		}
 
-		pf, err := goParser.Parse(change.Path, content)
+		pf, err := parsers.Parse(lang, change.Path, content)
 		if err != nil {
 			stats.FilesFailed++
 			stats.FileErrors[change.Path] = err.Error()
@@ -190,7 +190,7 @@ func (ix *Indexer) IncrementalSync(ctx context.Context, repo *registry.Repositor
 	// --- Reconnect cross-file relationships repository-wide (spec §10.1) ---
 	// Recomputed globally rather than incrementally: a changed file can affect
 	// callers anywhere, and at this scale correctness beats cleverness.
-	if err := ix.rebuildCrossFileEdges(ctx, mirror, repoGraphID, to, goParser, stats); err != nil {
+	if err := ix.rebuildCrossFileEdges(ctx, mirror, repoGraphID, to, parsers, stats); err != nil {
 		return nil, err
 	}
 
@@ -247,7 +247,7 @@ func (ix *Indexer) carryForwardFileIdentity(ctx context.Context, repoGraphID, ol
 
 // rebuildCrossFileEdges recomputes call and implements edges for the whole
 // repository at the target commit.
-func (ix *Indexer) rebuildCrossFileEdges(ctx context.Context, mirror *gitmirror.Mirror, repoGraphID, commit string, goParser *parser.GoParser, stats *Stats) error {
+func (ix *Indexer) rebuildCrossFileEdges(ctx context.Context, mirror *gitmirror.Mirror, repoGraphID, commit string, parsers *parser.Set, stats *Stats) error {
 	entries, err := mirror.ListTree(ctx, commit)
 	if err != nil {
 		return err
@@ -259,10 +259,10 @@ func (ix *Indexer) rebuildCrossFileEdges(ctx context.Context, mirror *gitmirror.
 
 	for _, entry := range entries {
 		content, lang, ok, err := ix.loadIndexable(ctx, mirror, commit, entry)
-		if err != nil || !ok || lang != parser.LanguageGo {
+		if err != nil || !ok || lang == parser.LanguageMarkdown {
 			continue
 		}
-		pf, err := goParser.Parse(entry.Path, content)
+		pf, err := parsers.Parse(lang, entry.Path, content)
 		if err != nil {
 			continue
 		}

@@ -264,7 +264,9 @@ func (t *Traverser) EntitiesByID(ctx context.Context, ids []string) (map[string]
 }
 
 func (t *Traverser) query(ctx context.Context, cypher string, params map[string]any, distance int, defaultRelation string) ([]GraphHit, error) {
-	session := t.graph.Session(ctx)
+	// Read session: traversal serves user questions, which must never write
+	// to the graph they are asking about.
+	session := t.graph.ReadSession(ctx)
 	defer func() { _ = session.Close(ctx) }()
 
 	result, err := session.ExecuteRead(ctx, func(tx neo4j.ManagedTransaction) (any, error) {
@@ -306,7 +308,7 @@ func (t *Traverser) query(ctx context.Context, cypher string, params map[string]
 }
 
 func (t *Traverser) paths(ctx context.Context, cypher string, params map[string]any) ([]GraphPath, error) {
-	session := t.graph.Session(ctx)
+	session := t.graph.ReadSession(ctx)
 	defer func() { _ = session.Close(ctx) }()
 
 	result, err := session.ExecuteRead(ctx, func(tx neo4j.ManagedTransaction) (any, error) {

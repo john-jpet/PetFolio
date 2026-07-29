@@ -17,6 +17,8 @@ const (
 	LanguageJavaScript Language = "javascript"
 	LanguagePython     Language = "python"
 	LanguageC          Language = "c"
+	LanguageGDScript   Language = "gdscript"
+	LanguageAssembly   Language = "assembly"
 	LanguageCPP        Language = "cpp"
 	LanguageKotlin     Language = "kotlin"
 )

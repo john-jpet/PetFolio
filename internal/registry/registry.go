@@ -304,3 +304,24 @@ func scanRepository(row rowScanner) (*Repository, error) {
 	}
 	return &r, nil
 }
+
+// Delete removes a repository from the registry.
+//
+// Every repository-scoped table declares ON DELETE CASCADE, so sync jobs,
+// locks and search documents go with it in the same statement. Webhook
+// deliveries deliberately survive with a NULL repository — they are a record of
+// what arrived, and losing that would hide a delivery that was accepted before
+// the repository was removed.
+//
+// The Neo4j subgraph and the on-disk mirror are not this package's to delete;
+// the caller is responsible for those.
+func (r *Registry) Delete(ctx context.Context, id string) error {
+	tag, err := r.pool.Exec(ctx, `DELETE FROM repositories WHERE id = $1::uuid`, id)
+	if err != nil {
+		return fmt.Errorf("deleting repository %s: %w", id, err)
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}

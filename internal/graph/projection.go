@@ -21,6 +21,11 @@ type ProjectionNode struct {
 	Stale      bool    `json:"stale"`
 	// Size is a rendering hint (e.g. symbol count for a package).
 	Size int `json:"size,omitempty"`
+	// Parent makes this a compound child: the renderer nests it inside the
+	// named node, so children stay with their parent under any layout.
+	Parent string `json:"parent,omitempty"`
+	// Language is carried for per-language styling and filtering.
+	Language string `json:"language,omitempty"`
 }
 
 // ProjectionEdge is a relationship in a view.
