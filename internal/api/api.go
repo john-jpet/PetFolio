@@ -987,6 +987,22 @@ func (s *Server) handleRepositorySummaries(c *gin.Context) {
 	if summaries == nil {
 		summaries = []graphpkg.RepositorySummary{}
 	}
+
+	// Attach the registry UUID, which the graph has no knowledge of. Without it
+	// a caller holding a repository from /repositories cannot join these rows to
+	// it, since the two identifiers look nothing alike.
+	repos, err := s.reg.List(c.Request.Context())
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	byGraphID := map[string]string{}
+	for _, repo := range repos {
+		byGraphID[indexer.RepositoryGraphID(repo)] = repo.ID
+	}
+	for i := range summaries {
+		summaries[i].RepositoryID = byGraphID[summaries[i].GraphID]
+	}
 	c.JSON(http.StatusOK, gin.H{"repositories": summaries, "count": len(summaries)})
 }
 

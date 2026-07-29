@@ -345,8 +345,18 @@ that language statistics and exclusion rules are right, but have no adapter yet;
 
 ## The interface
 
-Three tabs, sharing one **scope** selector in the header: either a single
-repository or the whole portfolio.
+A fixed sidebar carries the three views and the repository list; the header it
+replaced was taking vertical space the graph wanted. Repositories are listed
+with their symbol counts, largest first, so picking one is a single click and
+the list doubles as a sense of where the weight sits.
+
+The palette is greyscale with one indigo-violet accent, spent only on the active
+rail, focus rings and bar fills. Identifiers and counts are set in a monospaced
+face with tabular figures throughout — this is an app about code symbols, so
+they align into columns wherever they appear. Light and dark are both first
+class, toggled from the sidebar and remembered; the graph canvas gets its own
+pair of palettes, since a canvas has no CSS cascade and a fill that carries a
+shape on white does not carry it on near-black.
 
 **Ask** puts a question to one repository's graph and answers it from retrieved
 evidence, with citations that resolve to a file and line range at the indexed
@@ -395,10 +405,10 @@ Stabilization iterations scale down as the graph grows, because a physics step
 costs roughly linearly in node count and a fixed count that is instant at 50
 nodes takes half a minute at 1000.
 
-**Dashboard** lists every node label and relationship type with its count, the
-graph layer it belongs to, and what it represents — including types that exist
-in the schema but are not yet populated, so the model is visible rather than
-inferred from whatever happens to be present.
+**Dashboard** lists every populated node label and relationship type with its
+count, grouped by graph layer. What each type means is carried on the row's
+tooltip rather than in a third column: as prose it tripled the height of the
+table and turned a scannable census into a wall of text.
 
 Two counts that would otherwise mislead are called out explicitly:
 

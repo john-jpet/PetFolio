@@ -246,6 +246,10 @@ func (r *Reader) SchemaSummary(ctx context.Context, repositoryID string) (*Schem
 
 // RepositorySummary is one row of the multi-repository overview.
 type RepositorySummary struct {
+	// GraphID identifies the subgraph. RepositoryID is the registry UUID, which
+	// the graph does not know and the API fills in — everywhere else in this API
+	// `repository_id` means the registry UUID, so it has to mean that here too.
+	GraphID      string           `json:"graph_id"`
 	RepositoryID string           `json:"repository_id"`
 	Name         string           `json:"name"`
 	Files        int64            `json:"files"`
@@ -276,12 +280,12 @@ func (r *Reader) RepositorySummaries(ctx context.Context) ([]RepositorySummary, 
 		for res.Next(ctx) {
 			rec := res.Record()
 			rs := RepositorySummary{
-				RepositoryID: strVal(rec, "id"),
-				Name:         strVal(rec, "name"),
-				Files:        intVal(rec, "files"),
-				Symbols:      intVal(rec, "symbols"),
-				Calls:        intVal(rec, "calls"),
-				Languages:    map[string]int64{},
+				GraphID:   strVal(rec, "id"),
+				Name:      strVal(rec, "name"),
+				Files:     intVal(rec, "files"),
+				Symbols:   intVal(rec, "symbols"),
+				Calls:     intVal(rec, "calls"),
+				Languages: map[string]int64{},
 			}
 			if v, ok := rec.Get("langs"); ok && v != nil {
 				if list, ok := v.([]any); ok {

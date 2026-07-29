@@ -106,7 +106,10 @@ export interface SchemaSummary {
 }
 
 export interface RepositorySummary {
+  /** Registry UUID, matching `Repository.id`. */
   repository_id: string;
+  /** Subgraph identifier, used only inside the graph store. */
+  graph_id: string;
   name: string;
   files: number;
   symbols: number;

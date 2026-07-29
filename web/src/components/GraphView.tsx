@@ -8,12 +8,94 @@ interface Props {
   /** Entity IDs to emphasize, e.g. the ones an answer cited. */
   highlighted?: string[];
   onSelect?: (entityId: string, label: string) => void;
+  /** Node and edge colours are chosen per theme; canvas has no CSS cascade. */
+  theme?: "light" | "dark";
 }
 
-const BORDER = "#0f172a";
-const UNCERTAIN_BORDER = "#f59e0b";
-const HIGHLIGHT_BORDER = "#fbbf24";
-const LABEL = "#e2e8f0";
+/**
+ * Canvas gets no cascade, so every colour vis-network draws has to be handed to
+ * it explicitly — and swapped when the theme does.
+ *
+ * The two palettes are not inversions of one another. On a light canvas a fill
+ * carries a shape at low lightness and high chroma; on a dark one the same hue
+ * has to be lifted well past its light-mode lightness or the node reads as a
+ * hole rather than an object.
+ */
+interface Palette {
+  border: string;
+  uncertain: string;
+  highlight: string;
+  label: string;
+  labelStroke: string;
+  edge: string;
+  edgeFaint: string;
+  types: Record<string, string>;
+}
+
+const TYPE_HUES_LIGHT: Record<string, string> = {
+  repository: "#475569",
+  package: "#1d6fd0",
+  directory: "#1d6fd0",
+  file: "#0f766e",
+  interface: "#7c3aed",
+  struct: "#b45309",
+  class: "#b45309",
+  method: "#be123c",
+  function: "#15803d",
+  module: "#6d28d9",
+  document: "#a16207",
+  document_section: "#a16207",
+  documentation_chunk: "#ca8a04",
+  constant: "#64748b",
+  variable: "#64748b",
+  type_alias: "#0e7490",
+  enum: "#a21caf",
+};
+
+const TYPE_HUES_DARK: Record<string, string> = {
+  repository: "#94a3b8",
+  package: "#60a5fa",
+  directory: "#60a5fa",
+  file: "#2dd4bf",
+  interface: "#c4b5fd",
+  struct: "#fbbf24",
+  class: "#fbbf24",
+  method: "#fb7185",
+  function: "#4ade80",
+  module: "#a78bfa",
+  document: "#fcd34d",
+  document_section: "#fcd34d",
+  documentation_chunk: "#fde68a",
+  constant: "#94a3b8",
+  variable: "#94a3b8",
+  type_alias: "#22d3ee",
+  enum: "#e879f9",
+};
+
+const PALETTES: Record<"light" | "dark", Palette> = {
+  light: {
+    border: "#ffffff",
+    uncertain: "#b45309",
+    highlight: "#5b4fd6",
+    label: "#1f2328",
+    labelStroke: "#ffffff",
+    // Measured against the light canvas (#fafbfc): the previous pair sat at
+    // about 1.1:1, which drew the containment skeleton as nothing at all.
+    edge: "#98a0ab",
+    edgeFaint: "#c4cad3",
+    types: TYPE_HUES_LIGHT,
+  },
+  dark: {
+    border: "#0e1014",
+    uncertain: "#fbbf24",
+    highlight: "#8f86f2",
+    label: "#e6e8ec",
+    labelStroke: "#0e1014",
+    edge: "#4b525e",
+    edgeFaint: "#2e333c",
+    types: TYPE_HUES_DARK,
+  },
+};
 /** How long physics keeps running after a drag is released. */
 const SETTLE_MS = 1200;
 
@@ -62,60 +144,33 @@ function shapeFor(type: string): string {
   }
 }
 
-function colorFor(type: string): string {
-  switch (type) {
-    case "repository":
-      return "#1f2937";
-    case "package":
-    case "directory":
-      return "#0369a1";
-    case "file":
-      return "#0f766e";
-    case "interface":
-      return "#7c3aed";
-    case "struct":
-    case "class":
-      return "#b45309";
-    case "method":
-      return "#be123c";
-    case "function":
-      return "#15803d";
-    case "module":
-      return "#4c1d95";
-    case "document":
-    case "document_section":
-      return "#854d0e";
-    case "documentation_chunk":
-      return "#a16207";
-    case "constant":
-    case "variable":
-      return "#334155";
-    case "type_alias":
-      return "#0e7490";
-    case "enum":
-      return "#a21caf";
-    default:
-      return "#475569";
-  }
+function colorFor(type: string, p: Palette): string {
+  return p.types[type] ?? (p === PALETTES.light ? "#64748b" : "#8c929e");
 }
 
-function edgeColorFor(type: string, uncertain: boolean): string {
+function edgeColorFor(type: string, uncertain: boolean, p: Palette): string {
   switch (type) {
     case "CALLS":
-      return "#0ea5e9";
+      return p.types.function;
     case "IMPLEMENTS":
-      return "#a855f7";
-    // IMPORTS dominates by count at portfolio scale; dimming it stops the
-    // dependency mesh from burying the edges that carry more meaning.
+      return p.types.interface;
+    // Containment is the skeleton: present everywhere, so it stays quiet and
+    // lets the edges that carry meaning read on top of it.
+    case "CONTAINS":
+    case "DEFINES":
+    case "HAS_DOCUMENT":
+      return p.edgeFaint;
+    // IMPORTS dominates by count; dimming it stops the dependency mesh from
+    // burying everything else.
     case "IMPORTS":
-      return "#1e293b";
+      return p.edgeFaint;
     case "DOCUMENTS":
     case "DOCUMENTED_BY":
     case "DESCRIBES_PACKAGE":
     case "REFERENCES_FILE":
-      return "#15803d";
+      return p.types.document;
     default:
-      return uncertain ? "#78716c" : "#475569";
+      return uncertain ? p.uncertain : p.edge;
   }
 }
 
@@ -129,42 +184,45 @@ function nodeTitle(n: ProjectionNode): string {
   return parts.join("\n");
 }
 
-function toNode(n: ProjectionNode, highlighted: boolean): Node {
+function toNode(n: ProjectionNode, highlighted: boolean, p: Palette): Node {
   // Low confidence gets a dashed border in addition to a shape cue, so the
   // signal survives for colour-blind viewers (spec §24.4).
   const uncertain = n.confidence < 0.8;
-  const background = colorFor(n.type);
+  const background = colorFor(n.type, p);
   return {
     id: n.id,
     label: n.label,
     shape: shapeFor(n.type),
-    size: 10 + Math.min(14, (n.size ?? 0) / 3),
-    borderWidth: highlighted ? 4 : 2,
-    borderWidthSelected: highlighted ? 4 : 3,
+    size: 12 + Math.min(14, (n.size ?? 0) / 3),
+    // The border exists to separate overlapping nodes, so it is drawn in the
+    // canvas colour. At fit-to-screen zoom a 2px ring on a 12px node is most of
+    // the node, which erased the type colour entirely — 1px separates without
+    // swallowing the fill.
+    borderWidth: highlighted ? 3 : 1,
+    borderWidthSelected: highlighted ? 3 : 2,
     color: {
       background,
-      border: highlighted
-        ? HIGHLIGHT_BORDER
-        : uncertain
-          ? UNCERTAIN_BORDER
-          : BORDER,
-      highlight: { background, border: HIGHLIGHT_BORDER },
-      hover: { background, border: HIGHLIGHT_BORDER },
+      border: highlighted ? p.highlight : uncertain ? p.uncertain : p.border,
+      highlight: { background, border: p.highlight },
+      hover: { background, border: p.highlight },
     },
     shapeProperties: { borderDashes: uncertain ? [4, 3] : false },
     font: {
-      color: highlighted ? HIGHLIGHT_BORDER : LABEL,
+      color: highlighted ? p.highlight : p.label,
       size: highlighted ? 12 : 9,
+      // A halo keeps a label legible where it crosses an edge or a neighbour.
+      strokeWidth: 3,
+      strokeColor: p.labelStroke,
     },
     title: nodeTitle(n),
   };
 }
 
-function toEdge(e: ProjectionEdge): Edge {
+function toEdge(e: ProjectionEdge, p: Palette): Edge {
   // Uncertain edges must not read as fact (spec §36.2), so resolution drives
   // line style, not just colour.
   const uncertain = e.resolution === "probable" || e.confidence < 0.8;
-  const color = edgeColorFor(e.type, uncertain);
+  const color = edgeColorFor(e.type, uncertain, p);
   return {
     id: e.id,
     from: e.source,
@@ -325,19 +383,19 @@ function seedPositions(
  * are cheap to defend against here, and the API has more than one projection
  * builder capable of emitting the same edge id twice.
  */
-function buildData(projection: Projection, highlighted: string[]) {
+function buildData(projection: Projection, highlighted: string[], p: Palette) {
   const seeds = seedPositions(projection.nodes);
   const nodes = new Map<string, Node>();
   for (const n of projection.nodes) {
     if (nodes.has(n.id)) continue;
     const seed = seeds.get(n.id);
-    nodes.set(n.id, { ...toNode(n, highlighted.includes(n.id)), ...seed });
+    nodes.set(n.id, { ...toNode(n, highlighted.includes(n.id), p), ...seed });
   }
   const edges = new Map<string, Edge>();
   const connected = new Set<string>();
   for (const e of projection.edges) {
     if (edges.has(e.id) || !nodes.has(e.source) || !nodes.has(e.target)) continue;
-    edges.set(e.id, toEdge(e));
+    edges.set(e.id, toEdge(e, p));
     connected.add(e.source);
     connected.add(e.target);
   }
@@ -354,7 +412,13 @@ function buildData(projection: Projection, highlighted: string[]) {
   return { nodes: kept, edges: [...edges.values()], isolated };
 }
 
-export function GraphView({ projection, highlighted = [], onSelect }: Props) {
+export function GraphView({
+  projection,
+  highlighted = [],
+  onSelect,
+  theme = "dark",
+}: Props) {
+  const palette = PALETTES[theme];
   const containerRef = useRef<HTMLDivElement>(null);
   const networkRef = useRef<Network | null>(null);
   const nodesRef = useRef<DataSet<Node> | null>(null);
@@ -368,7 +432,7 @@ export function GraphView({ projection, highlighted = [], onSelect }: Props) {
   useEffect(() => {
     if (!containerRef.current) return;
 
-    const initial = buildData(projection, highlighted);
+    const initial = buildData(projection, highlighted, palette);
     const nodes = new DataSet<Node>(initial.nodes);
     const edges = new DataSet<Edge>(initial.edges);
 
@@ -452,7 +516,7 @@ export function GraphView({ projection, highlighted = [], onSelect }: Props) {
         for (const n of sub.nodes) {
           if (nodes.get(n.id) || seenNodes.has(n.id)) continue;
           seenNodes.add(n.id);
-          newNodes.push(toNode(n, highlighted.includes(n.id)));
+          newNodes.push(toNode(n, highlighted.includes(n.id), palette));
         }
         nodes.add(newNodes);
 
@@ -462,7 +526,7 @@ export function GraphView({ projection, highlighted = [], onSelect }: Props) {
           if (edges.get(e.id) || seenEdges.has(e.id)) continue;
           if (!nodes.get(e.source) || !nodes.get(e.target)) continue;
           seenEdges.add(e.id);
-          newEdges.push(toEdge(e));
+          newEdges.push(toEdge(e, palette));
         }
         edges.add(newEdges);
 
@@ -505,6 +569,37 @@ export function GraphView({ projection, highlighted = [], onSelect }: Props) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [projection, onSelect]);
 
+  // Repaint in place when the theme changes. Rebuilding the network would be
+  // simpler but would discard the settled layout and the user's pan and zoom
+  // for what is only a change of colour.
+  useEffect(() => {
+    const nodes = nodesRef.current;
+    const edges = edgesRef.current;
+    if (!nodes || !edges) return;
+
+    nodes.update(
+      projection.nodes
+        .filter((n) => nodes.get(n.id))
+        .map((n) => {
+          const { x, y, ...rest } = toNode(
+            n,
+            highlighted.includes(n.id),
+            palette,
+          ) as Node & { x?: number; y?: number };
+          void x;
+          void y;
+          return rest;
+        }),
+    );
+    edges.update(
+      projection.edges
+        .filter((e) => edges.get(e.id))
+        .map((e) => toEdge(e, palette)),
+    );
+    // Only the palette drives this; the graph itself is rebuilt elsewhere.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [theme]);
+
   // Apply highlighting and re-focus in place, so clicking a citation moves the
   // graph to the cited entity without discarding the user's current view
   // (spec §23.6).
@@ -517,23 +612,25 @@ export function GraphView({ projection, highlighted = [], onSelect }: Props) {
     nodes.forEach((node) => {
       const id = String(node.id);
       const on = highlighted.includes(id);
-      const wasOn = node.borderWidth === 4;
+      const wasOn = node.borderWidth === 3;
       if (on === wasOn) return;
       updates.push({
         id,
-        borderWidth: on ? 4 : 2,
-        borderWidthSelected: on ? 4 : 3,
+        borderWidth: on ? 3 : 1,
+        borderWidthSelected: on ? 3 : 2,
         color: {
           ...(typeof node.color === "object" ? node.color : {}),
           border: on
-            ? HIGHLIGHT_BORDER
+            ? palette.highlight
             : node.shapeProperties?.borderDashes
-              ? UNCERTAIN_BORDER
-              : BORDER,
+              ? palette.uncertain
+              : palette.border,
         },
         font: {
-          color: on ? HIGHLIGHT_BORDER : LABEL,
+          color: on ? palette.highlight : palette.label,
           size: on ? 12 : 9,
+          strokeWidth: 3,
+          strokeColor: palette.labelStroke,
         },
       });
     });

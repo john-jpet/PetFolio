@@ -1,41 +1,44 @@
 import { useEffect, useRef, useState, useCallback } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { api } from "./api";
+import { useTheme } from "./theme";
 import { GraphView } from "./components/GraphView";
 import { ChatView } from "./components/ChatView";
 import { Dashboard } from "./components/Dashboard";
 
-/** Empty string is the "whole portfolio" scope. */
+/** Empty string is the whole-portfolio scope, which only the Dashboard uses. */
 const ALL = "";
 
-const TABS = ["ask", "graph", "dashboard"] as const;
-type Tab = (typeof TABS)[number];
+const VIEWS = ["ask", "graph", "dashboard"] as const;
+type View = (typeof VIEWS)[number];
 
-const TAB_LABELS: Record<Tab, string> = {
+const VIEW_LABELS: Record<View, string> = {
   ask: "Ask",
   graph: "Graph",
   dashboard: "Dashboard",
 };
 
+// Geometric marks rather than an icon set: three glyphs do not justify a
+// dependency, and these read at 15px without needing colour.
+const VIEW_ICONS: Record<View, string> = {
+  ask: "?",
+  graph: "◈",
+  dashboard: "▤",
+};
+
 export default function App() {
-  // Empty until the repository list arrives, then pinned to a real repository:
-  // two of the three tabs are single-repository by nature, so opening on the
-  // portfolio would leave both of them asking the user to pick something.
   const [scope, setScope] = useState<string>(ALL);
-  const [tab, setTab] = useState<Tab>("ask");
+  const [view, setView] = useState<View>("ask");
   const [selected, setSelected] = useState<string | null>(null);
   const [highlighted, setHighlighted] = useState<string[]>([]);
-  // Every layer is on by default: the whole portfolio graph is small enough to
-  // fetch at once, and starting empty made the view look broken.
+  const [theme, toggleTheme] = useTheme();
   const [layers, setLayers] = useState({
     symbols: true,
     docs: true,
     external: true,
   });
-  // The graph is mounted on first visit to its tab and then kept mounted, so
-  // switching tabs does not throw away a layout that took seconds to settle —
-  // or the pan and zoom the user set up. Mounting it hidden from the start
-  // would instead build the network in a zero-width container.
+  // Mounted on first visit to the Graph view and kept mounted afterwards, so
+  // switching views does not discard a layout that took seconds to settle.
   const [graphMounted, setGraphMounted] = useState(false);
 
   const repos = useQuery({
@@ -43,15 +46,24 @@ export default function App() {
     queryFn: api.listRepositories,
   });
 
+  // Per-repository totals drive the sidebar counts as well as the dashboard.
+  const summary = useQuery({ queryKey: ["summary"], queryFn: api.summary });
+
   const repoList = repos.data?.repositories ?? [];
   const scoped = scope ? repoList.find((r) => r.id === scope) : undefined;
+
+  const symbolCounts = new Map(
+    (summary.data?.repositories ?? []).map((r) => [r.repository_id, r.symbols]),
+  );
+  // Largest first: the sidebar doubles as a sense of where the weight is.
+  const orderedRepos = [...repoList].sort(
+    (a, b) => (symbolCounts.get(b.id) ?? 0) - (symbolCounts.get(a.id) ?? 0),
+  );
 
   const status = useQuery({
     queryKey: ["sync-status", scope],
     queryFn: () => api.syncStatus(scope),
     enabled: !!scope,
-    // Poll while a sync is in flight so the status view reflects reality
-    // (spec §23.7 requires stale state to be visible).
     refetchInterval: (q) =>
       q.state.data &&
       ["syncing", "cloning", "sync_queued"].includes(q.state.data.status)
@@ -59,8 +71,6 @@ export default function App() {
         : false,
   });
 
-  // Keyed on the indexed commit so a completed sync invalidates the drawing
-  // rather than leaving a graph from the previous commit on screen.
   const topology = useQuery({
     queryKey: [
       "topology",
@@ -71,151 +81,148 @@ export default function App() {
       status.data?.indexed_commit,
     ],
     queryFn: () => api.topology(scope, layers, 4000),
-    // Only fetched once the Graph tab has been opened, and only for a single
-    // repository: it is by far the heaviest request, and the portfolio-wide
-    // topology is no longer drawn.
     enabled: graphMounted && !!scope,
   });
 
   useEffect(() => {
-    if (tab === "graph") setGraphMounted(true);
-  }, [tab]);
+    if (view === "graph") setGraphMounted(true);
+  }, [view]);
 
-  // Pick a repository once, the first time the list arrives.
-  //
-  // Guarded by a ref rather than by `scope === ALL`: react-query refetches the
-  // list on window focus, and without the guard that would snap the scope back
-  // to a repository every time, silently undoing a deliberate switch to the
-  // portfolio view.
-  const defaultedScope = useRef(false);
+  // Pick a repository once, the first time the list arrives. Guarded by a ref
+  // rather than by the current scope: react-query refetches on window focus,
+  // and without the guard that would undo a deliberate switch to the portfolio.
+  const defaulted = useRef(false);
   useEffect(() => {
-    if (defaultedScope.current || repoList.length === 0) return;
-    defaultedScope.current = true;
-    setScope(repoList[0].id);
+    if (defaulted.current || orderedRepos.length === 0) return;
+    // Wait for the totals too: they decide the ordering, so defaulting before
+    // they arrive picks whatever the list happened to return first rather than
+    // the largest repository.
+    if (summary.isLoading) return;
+    defaulted.current = true;
+    setScope(orderedRepos[0].id);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [repos.data]);
+  }, [repos.data, summary.data, summary.isLoading]);
 
   const onSelect = useCallback((id: string, label: string) => {
-    setSelected(`${label} (${id.slice(0, 28)}…)`);
+    setSelected(`${label}  ${id.slice(0, 24)}…`);
   }, []);
 
-  // Clicking a citation in Ask means "show me this in the graph", which now
-  // lives behind another tab. Without this the citation link would quietly do
-  // nothing visible.
-  const onFocusCitation = useCallback(() => setTab("graph"), []);
+  // A citation means "show me this in the graph", which lives behind another
+  // view; without this the link would appear to do nothing.
+  const onFocusCitation = useCallback(() => setView("graph"), []);
 
   useEffect(() => {
-    document.title = scoped ? `PetFolio — ${scoped.name}` : "PetFolio";
+    document.title = scoped ? `${scoped.name} · PetFolio` : "PetFolio";
   }, [scoped]);
 
   if (repos.isLoading) return <div className="boot">Loading…</div>;
   if (repos.error)
-    return (
-      <div className="boot error">Cannot reach the API: {String(repos.error)}</div>
-    );
+    return <div className="boot error">Cannot reach the API. Is it running?</div>;
   if (repoList.length === 0)
     return (
       <div className="boot">
-        No repository registered. POST to <code>/api/v1/repositories</code> to add one.
+        No repositories yet. Register one with <code>POST /api/v1/repositories</code>.
       </div>
     );
 
   const s = status.data;
+  const statusTone =
+    s?.status === "ready" ? "" : s?.rebuild_required || s?.behind ? "danger" : "warn";
 
   return (
     <div className="app">
-      <header>
-        <h1>PetFolio</h1>
-        <span className="tagline">
-          A living knowledge graph of your engineering portfolio
-        </span>
-
-        <div className="scope">
-          <label htmlFor="scope-select">scope</label>
-          <select
-            id="scope-select"
-            value={scope}
-            onChange={(e) => {
-              setScope(e.target.value);
-              setHighlighted([]);
-              setSelected(null);
-            }}
-          >
-            <option value={ALL}>
-              All repositories ({repoList.length}) — dashboard only
-            </option>
-            {repoList.map((r) => (
-              <option key={r.id} value={r.id}>
-                {r.owner}/{r.name}
-              </option>
-            ))}
-          </select>
+      <aside className="sidebar">
+        <div className="brand">
+          <span className="brand-name">PetFolio</span>
+          <span className="brand-sub">graph</span>
         </div>
-      </header>
 
-      <section className="statusbar">
-        {scoped ? (
-          <>
-            <div>
-              <strong>
-                {scoped.owner}/{scoped.name}
-              </strong>
-              <span className="muted">
-                {" "}
-                · branch {s?.indexed_branch ?? scoped.indexed_branch}
+        <nav className="nav" aria-label="Views">
+          {VIEWS.map((v) => (
+            <button
+              key={v}
+              className={view === v ? "nav-item active" : "nav-item"}
+              aria-current={view === v ? "page" : undefined}
+              onClick={() => setView(v)}
+            >
+              <span className="nav-icon" aria-hidden="true">
+                {VIEW_ICONS[v]}
               </span>
-            </div>
-            <div>
-              <span className={`badge ${s?.status === "ready" ? "ok" : "warn"}`}>
-                {s?.status ?? scoped.status}
-              </span>
-              {s?.behind && <span className="badge danger">behind target</span>}
-              {s?.rebuild_required && (
-                <span className="badge danger">rebuild required</span>
-              )}
-              <span className="badge">
-                indexed @{s?.indexed_commit?.slice(0, 8) ?? "none"}
-              </span>
-            </div>
-            {s?.last_error && (
-              <div className="error">last error: {s.last_error}</div>
-            )}
-          </>
-        ) : (
-          <div>
-            <strong>Whole portfolio</strong>
-            <span className="muted">
-              {" "}
-              · {repoList.length} repositories · Dashboard shows the totals;
-              pick a repository above to explore its graph or ask questions
-            </span>
-          </div>
-        )}
-      </section>
+              {VIEW_LABELS[v]}
+            </button>
+          ))}
+        </nav>
 
-      <nav className="tabs" role="tablist" aria-label="Views">
-        {TABS.map((t) => (
+        <div className="rail-label">Repositories</div>
+        <div className="repo-list">
+          {orderedRepos.map((r) => (
+            <button
+              key={r.id}
+              className={scope === r.id ? "repo-item active" : "repo-item"}
+              aria-current={scope === r.id ? "true" : undefined}
+              onClick={() => {
+                setScope(r.id);
+                setHighlighted([]);
+                setSelected(null);
+              }}
+              title={`${r.owner}/${r.name}`}
+            >
+              <span className="repo-name">{r.name}</span>
+              <span className="repo-count">{symbolCounts.get(r.id) ?? "—"}</span>
+            </button>
+          ))}
           <button
-            key={t}
-            role="tab"
-            id={`tab-${t}`}
-            aria-selected={tab === t}
-            aria-controls={`panel-${t}`}
-            className={tab === t ? "tab active" : "tab"}
-            onClick={() => setTab(t)}
+            className={scope === ALL ? "repo-item active" : "repo-item"}
+            onClick={() => setScope(ALL)}
+            title="Portfolio totals, shown on the Dashboard"
           >
-            {TAB_LABELS[t]}
+            <span className="repo-name">All repositories</span>
+            <span className="repo-count">{repoList.length}</span>
           </button>
-        ))}
-      </nav>
+        </div>
 
-      <main>
-        <div
-          className="pane chat-pane"
-          role="tabpanel"
-          id="panel-ask"
-          aria-labelledby="tab-ask"
-          hidden={tab !== "ask"}
+        <div className="sidebar-foot">
+          <button
+            className="theme-toggle"
+            onClick={toggleTheme}
+            aria-label={`Switch to ${theme === "dark" ? "light" : "dark"} theme`}
+          >
+            <span className="nav-icon" aria-hidden="true">
+              {theme === "dark" ? "☾" : "☀"}
+            </span>
+            {theme === "dark" ? "Dark" : "Light"}
+          </button>
+        </div>
+      </aside>
+
+      <main className="main">
+        <header className="context">
+          <span className="context-title">
+            {scoped ? scoped.name : "All repositories"}
+          </span>
+          {scoped && (
+            <span className="context-meta">
+              {s?.indexed_branch ?? scoped.indexed_branch}
+              {s?.indexed_commit ? ` · ${s.indexed_commit.slice(0, 7)}` : ""}
+            </span>
+          )}
+          <span className="context-right">
+            {scoped && (
+              <span className={`status-dot ${statusTone}`}>
+                {s?.rebuild_required
+                  ? "rebuild required"
+                  : s?.behind
+                    ? "behind"
+                    : (s?.status ?? scoped.status)}
+              </span>
+            )}
+          </span>
+        </header>
+
+        <section
+          className="view scroll"
+          hidden={view !== "ask"}
+          aria-label="Ask"
         >
           {scope ? (
             <ChatView
@@ -226,103 +233,87 @@ export default function App() {
               onFocusCitation={onFocusCitation}
             />
           ) : (
-            // Retrieval is scoped to one repository end to end — search,
-            // traversal and citation validation all key on it — so asking
-            // across the whole portfolio is not something the engine can
-            // honestly answer yet. Say so rather than silently picking one.
-            <div className="muted pad">
-              Questions are answered against a single repository's graph. Choose
-              one from the scope selector above to ask.
+            // Retrieval keys on one repository end to end — search, traversal
+            // and citation validation all scope to it — so a portfolio-wide
+            // question is not something the engine can honestly answer.
+            <div className="empty-state">
+              Questions are answered against one repository.
+              <span className="sub">Pick one from the sidebar.</span>
             </div>
           )}
-        </div>
+        </section>
 
-        {/* Kept in the tree once mounted; `hidden` only stops it being shown. */}
         {graphMounted && (
-          <div
-            className="pane graph-pane"
-            role="tabpanel"
-            id="panel-graph"
-            aria-labelledby="tab-graph"
-            hidden={tab !== "graph"}
+          <section
+            className="view"
+            hidden={view !== "graph"}
+            aria-label="Graph"
           >
-            <div className="pane-head">
-              <span className="muted">
-                {scoped ? `${scoped.name} graph` : "No repository selected"}
-              </span>
-              {/* The toggles filter a drawing; with nothing drawn they would
-                  be controls that do nothing. */}
-              <span className="layer-toggles" hidden={!scope}>
-                {(
-                  [
-                    ["symbols", "symbols"],
-                    ["docs", "docs"],
-                    ["external", "deps"],
-                  ] as const
-                ).map(([key, label]) => (
-                  <label key={key} className="toggle">
-                    <input
-                      type="checkbox"
-                      checked={layers[key]}
-                      onChange={(e) =>
-                        setLayers((l) => ({ ...l, [key]: e.target.checked }))
-                      }
-                    />
-                    {label}
-                  </label>
-                ))}
-              </span>
-            </div>
             {!scope ? (
-              // Drawing all ten repositories at once produced a single dense
-              // mass rather than a portfolio: the clusters were there, but
-              // nothing in it could be read. One repository at a time is the
-              // scale this view is legible at.
-              <div className="muted pad">
-                The graph is explored one repository at a time. Choose one from
-                the scope selector above.
-                <br />
-                <span className="hint-small">
-                  Portfolio-wide totals live in the Dashboard.
+              <div className="empty-state">
+                The graph is explored one repository at a time.
+                <span className="sub">
+                  Portfolio totals live on the Dashboard.
                 </span>
               </div>
             ) : (
-              <>
+              <div className="graph-view">
+                <div className="graph-bar">
+                  <span className="layer-toggles">
+                    {(
+                      [
+                        ["symbols", "Symbols"],
+                        ["docs", "Docs"],
+                        ["external", "Dependencies"],
+                      ] as const
+                    ).map(([key, label]) => (
+                      <label key={key} className="toggle">
+                        <input
+                          type="checkbox"
+                          checked={layers[key]}
+                          onChange={(e) =>
+                            setLayers((l) => ({ ...l, [key]: e.target.checked }))
+                          }
+                        />
+                        {label}
+                      </label>
+                    ))}
+                  </span>
+                </div>
                 {topology.isLoading && (
-                  <div className="muted">Loading graph…</div>
+                  <div className="empty-state">Loading graph…</div>
                 )}
                 {topology.error && (
-                  <div className="error">{String(topology.error)}</div>
+                  <div className="empty-state error">
+                    {String(topology.error)}
+                  </div>
                 )}
                 {topology.data && (
                   <GraphView
                     projection={topology.data}
                     highlighted={highlighted}
                     onSelect={onSelect}
+                    theme={theme}
                   />
                 )}
-                {selected && (
-                  <div className="selected">selected: {selected}</div>
-                )}
-              </>
+                {selected && <div className="selected">{selected}</div>}
+              </div>
             )}
-          </div>
+          </section>
         )}
 
-        <div
-          className="pane dashboard-pane"
-          role="tabpanel"
-          id="panel-dashboard"
-          aria-labelledby="tab-dashboard"
-          hidden={tab !== "dashboard"}
+        <section
+          className="view scroll"
+          hidden={view !== "dashboard"}
+          aria-label="Dashboard"
         >
-          {tab === "dashboard" && (
+          {view === "dashboard" && (
             <Dashboard
               repositoryId={scope || undefined}
               indexedCommit={status.data?.indexed_commit}
             />
           )}
-        </div>
+        </section>
       </main>
     </div>
   );

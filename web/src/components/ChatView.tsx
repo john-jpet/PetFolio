@@ -123,10 +123,21 @@ export function ChatView({
     response?.answer.startsWith("The indexed graph does not contain enough") ??
     false;
 
+  // With no answer yet the prompt takes the pane rather than perching at the
+  // top of an empty screen; once there is something to read it sits above it.
+  const idle = !response && !error;
+
   return (
-    <div className="chat">
+    <div className={idle ? "ask column empty" : "ask column"}>
+      {idle && (
+        <div className="ask-head">
+          <h2>Ask {repositoryName ?? "this repository"}</h2>
+          <p>Answers are drawn from the indexed graph, with citations.</p>
+        </div>
+      )}
+
       <form
-        className="chat-input"
+        className="ask-form"
         onSubmit={(e) => {
           e.preventDefault();
           ask(question);
@@ -142,6 +153,24 @@ export function ChatView({
           {loading ? "…" : blocked ? `${cooldownLeft}s` : "Ask"}
         </button>
       </form>
+
+      {idle && (
+        <div className="suggestions">
+          {suggestions.map((s) => (
+            <button
+              key={s}
+              className="chip"
+              onClick={() => {
+                setQuestion(s);
+                ask(s);
+              }}
+              disabled={loading || blocked}
+            >
+              {s}
+            </button>
+          ))}
+        </div>
+      )}
 
       {(quota.remaining !== undefined || limited) && (
         <div className={limited ? "quota limited" : "quota"} role="status">
@@ -160,37 +189,22 @@ export function ChatView({
         </div>
       )}
 
-      <div className="suggestions">
-        {suggestions.map((s) => (
-          <button
-            key={s}
-            className="chip"
-            onClick={() => {
-              setQuestion(s);
-              ask(s);
-            }}
-            disabled={loading || blocked}
-          >
-            {s}
-          </button>
-        ))}
-      </div>
-
       {error && <div className="error">Request failed: {error}</div>}
 
       {response && (
         <div className="answer">
           <div className="answer-meta">
-            <span className="badge">{response.intent}</span>
-            <span className={`badge ${response.mode === "mock" ? "warn" : ""}`}>
-              {response.mode === "mock" ? "mock — no model called" : response.model}
+            <span className="tag">{response.intent}</span>
+            <span className={`tag ${response.mode === "mock" ? "warn" : ""}`}>
+              {response.mode === "mock" ? "mock · no model called" : response.model}
             </span>
-            <span className="badge">
-              confidence {(response.confidence * 100).toFixed(0)}%
+            <span className="tag">
+              {(response.confidence * 100).toFixed(0)}% confidence
             </span>
             {response.usage.dropped_citations > 0 && (
-              <span className="badge danger">
-                {response.usage.dropped_citations} unsupported citation(s) removed
+              <span className="tag danger">
+                {response.usage.dropped_citations} unsupported citation
+                {response.usage.dropped_citations === 1 ? "" : "s"} removed
               </span>
             )}
           </div>
@@ -208,24 +222,13 @@ export function ChatView({
                     <button
                       className="citation"
                       onClick={() => focusCitation(c)}
-                      title="Focus this entity in the graph"
+                      title="Show this in the graph"
                     >
-                      {c.file}:{c.start_line}–{c.end_line}
-                      <span className="commit">@{c.commit.slice(0, 8)}</span>
+                      <span className="ename">
+                        {c.file}:{c.start_line}–{c.end_line}
+                      </span>
+                      <span className="commit">{c.commit.slice(0, 7)}</span>
                     </button>
-                  </li>
-                ))}
-              </ul>
-            </>
-          )}
-
-          {response.graph_paths.length > 0 && (
-            <>
-              <h3>Graph paths</h3>
-              <ul className="paths">
-                {response.graph_paths.slice(0, 8).map((p, i) => (
-                  <li key={i}>
-                    <code>{p.from}</code> —{p.relation}→ <code>{p.to}</code>
                   </li>
                 ))}
               </ul>
@@ -245,11 +248,10 @@ export function ChatView({
                           openEvidence === e.evidence_id ? null : e.evidence_id,
                         )
                       }
+                      aria-expanded={openEvidence === e.evidence_id}
                     >
                       <span className="etype">{e.type}</span>
-                      <span className="ename">
-                        {e.qualified_name || e.title}
-                      </span>
+                      <span className="ename">{e.qualified_name || e.title}</span>
                       <span className="eloc">
                         {e.file}
                         {e.start_line ? `:${e.start_line}` : ""}
@@ -257,12 +259,23 @@ export function ChatView({
                     </button>
                     {openEvidence === e.evidence_id && (
                       <div className="evidence-body">
-                        <div className="why">
-                          retrieved because: {e.why.join(" · ")}
-                        </div>
+                        <div className="why">Retrieved: {e.why.join(" · ")}</div>
                         <pre>{e.excerpt}</pre>
                       </div>
                     )}
+                  </li>
+                ))}
+              </ul>
+            </>
+          )}
+
+          {response.graph_paths.length > 0 && (
+            <>
+              <h3>Graph paths</h3>
+              <ul className="paths">
+                {response.graph_paths.slice(0, 8).map((p, i) => (
+                  <li key={i}>
+                    <code>{p.from}</code> →{p.relation}→ <code>{p.to}</code>
                   </li>
                 ))}
               </ul>
